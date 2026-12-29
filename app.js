@@ -1,7 +1,7 @@
 import {
   reconstruct, syntheticRoom, voxelDownsample,
   makeDXF, makeSVG, makeOBJ, makePLY
-} from './core.js?v=0.2';
+} from './core.js?v=0.3';
 
 const $ = id => document.getElementById(id);
 const planCanvas = $('plan');
@@ -62,6 +62,11 @@ function processPoints() {
   model = reconstruct(input, { voxelSize: 0.055 });
   log(`Processed ${points.length} points in ${Math.round(performance.now() - started)} ms: ` +
       `${model.walls.length} walls, ${model.openings.length} openings, height ${model.height.toFixed(2)} m`);
+  if (model.regularization) {
+    log(`Regularization: rawWalls=${model.regularization.rawWallCount}, ` +
+        `selected=${model.regularization.selectedWallCount}, rejected=${model.regularization.rejectedWallCount}, ` +
+        `dominantAngle=${model.regularization.dominantAngleDeg.toFixed(1)}deg`);
+  }
   renderAll();
 }
 
@@ -765,7 +770,7 @@ async function startXR() {
 glCanvas.addEventListener('webglcontextlost', event => {
   event.preventDefault();
   log('WebGL context lost');
-  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.2.';
+  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.3.';
 });
 $('startXr').onclick = startXR;
 
@@ -787,5 +792,5 @@ $('startXr').onclick = startXR;
     }
   }
   drawPlan();
-  log(`Ready v0.2. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
+  log(`Ready v0.3. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
 })();

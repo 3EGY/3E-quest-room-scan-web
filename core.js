@@ -91,6 +91,293 @@ function classifyGap(points, line, t0, t1, floorY, ceilingY) {
   return { type: 'opening', sillHeight: 0, headerHeight: Math.min(2.4, ceilingY - floorY), confidence: 0.45 };
 }
 
+// Convert noisy Hough segments into a parametric architectural model.
+// The prior is deliberately RoomPlan-like: most walls share two perpendicular
+// directions, parallel duplicates are one wall, corners meet, and a wall does
+// not pass through a stronger perpendicular wall.
+function regularizeWalls(rawSegments) {
+  if (rawSegments.length < 2) {
+    return { walls: rawSegments, dominantAngle: rawSegments[0]?.angle || 0, rejected: 0 };
+  }
+
+  let dominantAngle = 0;
+  let bestScore = -Infinity;
+  for (let i = 0; i < 180; i++) {
+    const a = i * Math.PI / 180;
+    let score = 0;
+    for (const seg of rawSegments) {
+      const d = Math.min(angleDiff180(seg.angle, a), angleDiff180(seg.angle, a + Math.PI / 2));
+      const weight = seg.length * (0.4 + seg.confidence) * Math.min(2, seg.support / 250);
+      score += weight * Math.max(0, 1 - d / 0.28);
+    }
+    if (score > bestScore) { bestScore = score; dominantAngle = a; }
+  }
+
+  const ca = Math.cos(dominantAngle), sa = Math.sin(dominantAngle);
+  const toRoom = (x, z) => [x * ca + z * sa, -x * sa + z * ca];
+  const fromRoom = (u, v) => [u * ca - v * sa, u * sa + v * ca];
+
+  const aligned = [];
+  const angled = [];
+  for (const seg of rawSegments) {
+    const [u1, v1] = toRoom(seg.x1, seg.z1);
+    const [u2, v2] = toRoom(seg.x2, seg.z2);
+    const du = Math.abs(u2 - u1), dv = Math.abs(v2 - v1);
+    const major = Math.max(du, dv), minor = Math.min(du, dv);
+    if (major > 0 && minor / major <= 0.22) {
+      const axis = du >= dv ? 'u' : 'v'; // u: runs along u, constant v. v: runs along v, constant u.
+      aligned.push({
+        axis,
+        coord: axis === 'u' ? (v1 + v2) / 2 : (u1 + u2) / 2,
+        t0: axis === 'u' ? Math.min(u1, u2) : Math.min(v1, v2),
+        t1: axis === 'u' ? Math.max(u1, u2) : Math.max(v1, v2),
+        support: seg.support,
+        coverage: seg.verticalCoverage || 0.5,
+        confidence: seg.confidence,
+        score: seg.score
+      });
+    } else {
+      angled.push(seg);
+    }
+  }
+
+  // Cluster parallel duplicates. Depth noise and furniture fronts often make
+  // two or three lines for one physical wall; they become one weighted line.
+  aligned.sort((a, b) => a.axis.localeCompare(b.axis) || a.coord - b.coord);
+  const clusters = [];
+  for (const item of aligned) {
+    const cluster = clusters[clusters.length - 1];
+    if (cluster && cluster.axis === item.axis && Math.abs(item.coord - cluster.coord) <= 0.23) {
+      const weight = Math.max(1, item.support) * Math.max(0.4, item.t1 - item.t0);
+      cluster.coord = (cluster.coord * cluster.weight + item.coord * weight) / (cluster.weight + weight);
+      cluster.weight += weight;
+      cluster.items.push(item);
+    } else {
+      clusters.push({
+        axis: item.axis,
+        coord: item.coord,
+        weight: Math.max(1, item.support) * Math.max(0.4, item.t1 - item.t0),
+        items: [item]
+      });
+    }
+  }
+
+  // A cluster may contain collinear fragments. Bridge ordinary occlusion and
+  // doorway-sized gaps, but split clearly separate collinear walls.
+  let groups = [];
+  for (const cluster of clusters) {
+    const intervals = cluster.items
+      .map(item => ({ ...item }))
+      .sort((a, b) => a.t0 - b.t0);
+    let current = null;
+    for (const item of intervals) {
+      if (!current || item.t0 - current.t1 > 1.45) {
+        if (current) groups.push(current);
+        current = {
+          axis: cluster.axis, coord: cluster.coord,
+          t0: item.t0, t1: item.t1,
+          support: item.support,
+          coverage: item.coverage,
+          confidence: item.confidence,
+          score: item.score,
+          items: [item]
+        };
+      } else {
+        current.t1 = Math.max(current.t1, item.t1);
+        current.support += item.support;
+        current.coverage = Math.max(current.coverage, item.coverage);
+        current.confidence = Math.max(current.confidence, item.confidence);
+        current.score += item.score;
+        current.items.push(item);
+      }
+    }
+    if (current) groups.push(current);
+  }
+  for (const group of groups) {
+    group.length = group.t1 - group.t0;
+    group.score *= (0.55 + group.coverage) * Math.min(1.8, Math.max(0.5, group.length));
+  }
+  groups = groups.filter(g => g.length >= 0.6);
+
+  const bounds = {};
+  for (const axis of ['u', 'v']) {
+    const coords = groups.filter(g => g.axis === axis && g.length >= 0.9).map(g => g.coord);
+    bounds[axis] = coords.length ? [Math.min(...coords), Math.max(...coords)] : [0, 0];
+  }
+  for (const group of groups) {
+    const [lo, hi] = bounds[group.axis];
+    group.boundary = Math.abs(group.coord - lo) <= 0.3 || Math.abs(group.coord - hi) <= 0.3;
+  }
+
+  const touchesPerpendicular = group => groups.some(other =>
+    other.axis !== group.axis &&
+    (Math.abs(other.coord - group.t0) <= 0.6 || Math.abs(other.coord - group.t1) <= 0.6) &&
+    group.coord >= other.t0 - 0.6 && group.coord <= other.t1 + 0.6
+  );
+
+  const selected = [];
+  let rejected = 0;
+  for (const group of [...groups].sort((a, b) => b.score - a.score)) {
+    const duplicate = selected.some(other => {
+      if (other.axis !== group.axis || Math.abs(other.coord - group.coord) > 0.36) return false;
+      const overlap = Math.max(0, Math.min(other.t1, group.t1) - Math.max(other.t0, group.t0));
+      return overlap > Math.min(other.length, group.length) * 0.32;
+    });
+    if (duplicate) { rejected++; continue; }
+
+    // Interior lines need stronger evidence than boundary walls. This is
+    // where sofa backs, counters and depth shadows are usually rejected.
+    if (!group.boundary) {
+      const convincing = group.length >= 1.7 && group.coverage >= 0.5 && touchesPerpendicular(group);
+      const veryLong = group.length >= 2.7 && group.coverage >= 0.45;
+      if (!convincing && !veryLong) { rejected++; continue; }
+    }
+    selected.push(group);
+  }
+
+  // Complete corners and trim overshoot at perpendicular walls.
+  for (let iteration = 0; iteration < 2; iteration++) {
+    for (const group of selected) {
+      const candidates = selected
+        .filter(other => other.axis !== group.axis &&
+          group.coord >= other.t0 - 0.5 && group.coord <= other.t1 + 0.5)
+        .map(other => other.coord);
+      for (const end of ['t0', 't1']) {
+        let best = null;
+        for (const candidate of candidates) {
+          const delta = Math.abs(candidate - group[end]);
+          if (delta <= 0.85 && (!best || delta < best.delta)) best = { candidate, delta };
+        }
+        if (best) {
+          const old = group[end];
+          group[end] = best.candidate;
+          if (group.t1 - group.t0 < 0.6) group[end] = old;
+        }
+      }
+      group.length = group.t1 - group.t0;
+    }
+  }
+
+  // A weaker wall may meet a stronger wall, but should not cross through it.
+  const kept = [];
+  for (const group of [...selected].sort((a, b) => b.score - a.score)) {
+    let discard = false;
+    for (const other of kept) {
+      if (other.axis === group.axis) continue;
+      const crosses = group.axis === 'u'
+        ? other.coord > group.t0 + 0.35 && other.coord < group.t1 - 0.35 &&
+          group.coord > other.t0 + 0.35 && group.coord < other.t1 - 0.35
+        : group.coord > other.t0 + 0.35 && group.coord < other.t1 - 0.35 &&
+          other.coord > group.t0 + 0.35 && other.coord < group.t1 - 0.35;
+      if (!crosses) continue;
+      const bothStrongPartitions = !group.boundary && !other.boundary &&
+        group.length > 2.5 && other.length > 2.5;
+      if (bothStrongPartitions) continue;
+      const crossingT = other.coord;
+      const leftLength = crossingT - group.t0;
+      const rightLength = group.t1 - crossingT;
+      if (Math.max(leftLength, rightLength) < 0.85) {
+        discard = true;
+      } else if (leftLength >= rightLength) {
+        group.t1 = crossingT;
+      } else {
+        group.t0 = crossingT;
+      }
+      group.length = group.t1 - group.t0;
+    }
+    if (discard || group.length < 0.6) rejected++;
+    else kept.push(group);
+  }
+
+  const walls = kept
+    .sort((a, b) => a.axis.localeCompare(b.axis) || a.coord - b.coord)
+    .map((group, index) => {
+      const [x1, z1] = group.axis === 'u' ? fromRoom(group.t0, group.coord) : fromRoom(group.coord, group.t0);
+      const [x2, z2] = group.axis === 'u' ? fromRoom(group.t1, group.coord) : fromRoom(group.coord, group.t1);
+      return {
+        id: `wall-${index + 1}`,
+        type: 'wall',
+        x1, z1, x2, z2,
+        length: group.length,
+        support: group.support,
+        verticalCoverage: group.coverage,
+        confidence: Math.min(0.98, group.confidence + (group.boundary ? 0.05 : 0)),
+        score: group.score,
+        angle: Math.atan2(z2 - z1, x2 - x1),
+        axis: group.axis,
+        coord: group.coord,
+        t0: group.t0,
+        t1: group.t1,
+        boundary: group.boundary,
+        deleted: false
+      };
+    });
+
+  // Keep a genuinely angled wall only when it is long, well supported and
+  // connects to the orthogonal room shell at both ends.
+  for (const seg of angled) {
+    const nearWall = (x, z) => walls.some(w => {
+      const dx = w.x2 - w.x1, dz = w.z2 - w.z1;
+      const len2 = dx * dx + dz * dz || 1;
+      const t = Math.max(0, Math.min(1, ((x - w.x1) * dx + (z - w.z1) * dz) / len2));
+      return Math.hypot(x - (w.x1 + dx * t), z - (w.z1 + dz * t)) <= 0.38;
+    });
+    if (seg.length >= 2.2 && seg.confidence >= 0.75 && seg.verticalCoverage >= 0.62 &&
+        nearWall(seg.x1, seg.z1) && nearWall(seg.x2, seg.z2)) {
+      walls.push({ ...seg, id: `wall-${walls.length + 1}`, angled: true });
+    } else {
+      rejected++;
+    }
+  }
+
+  return { walls, dominantAngle, rejected, rawCount: rawSegments.length };
+}
+
+function regularizeOpenings(rawOpenings, walls) {
+  const snapped = [];
+  for (const opening of rawOpenings) {
+    let best = null;
+    for (const wall of walls) {
+      const dx = wall.x2 - wall.x1, dz = wall.z2 - wall.z1;
+      const length = Math.hypot(dx, dz) || 1;
+      const ux = dx / length, uz = dz / length;
+      const cx = opening.centerX - wall.x1, cz = opening.centerZ - wall.z1;
+      const t = cx * ux + cz * uz;
+      const distance = Math.abs(cx * uz - cz * ux);
+      if (distance > 0.24 || t < 0.15 || t > length - 0.15) continue;
+      if (!best || distance < best.distance) best = { wall, ux, uz, t, distance, length };
+    }
+    if (!best) continue;
+    const half = opening.width / 2;
+    const t0 = Math.max(0.05, best.t - half);
+    const t1 = Math.min(best.length - 0.05, best.t + half);
+    if (t1 - t0 < 0.4 || t1 - t0 > best.length * 0.82) continue;
+    snapped.push({
+      ...opening,
+      wallId: best.wall.id,
+      x1: best.wall.x1 + best.ux * t0,
+      z1: best.wall.z1 + best.uz * t0,
+      x2: best.wall.x1 + best.ux * t1,
+      z2: best.wall.z1 + best.uz * t1,
+      centerX: best.wall.x1 + best.ux * ((t0 + t1) / 2),
+      centerZ: best.wall.z1 + best.uz * ((t0 + t1) / 2),
+      width: t1 - t0,
+      wallT0: t0,
+      wallT1: t1
+    });
+  }
+  const unique = [];
+  for (const opening of snapped.sort((a, b) => b.confidence - a.confidence)) {
+    const duplicate = unique.some(other => {
+      if (other.wallId !== opening.wallId) return false;
+      const overlap = Math.max(0, Math.min(other.wallT1, opening.wallT1) - Math.max(other.wallT0, opening.wallT0));
+      return overlap > Math.min(other.width, opening.width) * 0.45;
+    });
+    if (!duplicate) unique.push({ ...opening, id: `opening-${unique.length + 1}` });
+  }
+  return unique;
+}
+
 export function detectWalls(points, floorY, ceilingY) {
   let candidates = points.filter(p => p[1] > floorY + 0.32 && p[1] < ceilingY - 0.22);
   // Bound Hough-transform work so returning from XR cannot freeze the page.
@@ -274,49 +561,19 @@ export function detectWalls(points, floorY, ceilingY) {
     }
   }
 
-  // Most buildings are dominated by two perpendicular wall directions.
-  // Keep those, plus any long segment that may be a genuine angled wall.
-  if (rawSegments.length > 4) {
-    let bestAngle = rawSegments[0].angle, bestWeight = -1;
-    for (let a = 0; a < Math.PI; a += Math.PI / 36) {
-      let weight = 0;
-      for (const seg of rawSegments) {
-        const d = Math.min(angleDiff180(seg.angle, a), angleDiff180(seg.angle, a + Math.PI / 2));
-        if (d < 0.18) weight += seg.length * seg.confidence;
-      }
-      if (weight > bestWeight) { bestWeight = weight; bestAngle = a; }
+  const regularized = regularizeWalls(rawSegments);
+  const uniqueOpenings = regularizeOpenings(openings, regularized.walls);
+  return {
+    walls: regularized.walls,
+    openings: uniqueOpenings,
+    candidateCount: candidates.length,
+    regularization: {
+      rawWallCount: regularized.rawCount,
+      selectedWallCount: regularized.walls.length,
+      rejectedWallCount: regularized.rejected,
+      dominantAngleDeg: regularized.dominantAngle * 180 / Math.PI
     }
-    for (let i = rawSegments.length - 1; i >= 0; i--) {
-      const seg = rawSegments[i];
-      const d = Math.min(angleDiff180(seg.angle, bestAngle), angleDiff180(seg.angle, bestAngle + Math.PI / 2));
-      if (d > 0.21 && seg.length < 1.8) rawSegments.splice(i, 1);
-    }
-  }
-
-  // Remove duplicate/near-duplicate wall segments, keeping the best score.
-  rawSegments.sort((a, b) => b.score - a.score);
-  const walls = [];
-  for (const seg of rawSegments) {
-    const duplicate = walls.some(other => {
-      if (angleDiff180(seg.angle, other.angle) > 0.22) return false;
-      const mx = (seg.x1 + seg.x2) / 2, mz = (seg.z1 + seg.z2) / 2;
-      const odx = other.x2 - other.x1, odz = other.z2 - other.z1;
-      const olen = Math.hypot(odx, odz) || 1;
-      const dist = Math.abs((mx - other.x1) * odz - (mz - other.z1) * odx) / olen;
-      const overlap = segmentOverlap(other, seg);
-      return dist < 0.18 && overlap > Math.min(seg.length, other.length) * 0.35;
-    });
-    if (!duplicate) walls.push(seg);
-  }
-
-  // Dedupe openings that were found from neighbouring Hough peaks.
-  const uniqueOpenings = [];
-  for (const op of openings.sort((a, b) => b.confidence - a.confidence)) {
-    if (!uniqueOpenings.some(o => Math.hypot(o.centerX - op.centerX, o.centerZ - op.centerZ) < 0.35)) {
-      uniqueOpenings.push(op);
-    }
-  }
-  return { walls, openings: uniqueOpenings, candidateCount: candidates.length };
+  };
 }
 
 export function convexHull(points2d) {
@@ -351,7 +608,7 @@ export function polygonArea(poly) {
 export function reconstruct(rawPoints, options = {}) {
   const points = voxelDownsample(rawPoints, options.voxelSize || 0.045);
   const { floorY, ceilingY, height } = estimateLevels(points);
-  const { walls, openings, candidateCount } = detectWalls(points, floorY, ceilingY);
+  const { walls, openings, candidateCount, regularization } = detectWalls(points, floorY, ceilingY);
   const floorPoints = points.filter(p => Math.abs(p[1] - floorY) < 0.12).map(p => [p[0], p[2]]);
   const wallEnds = walls.flatMap(w => [[w.x1, w.z1], [w.x2, w.z2]]);
   const floorPolygon = convexHull(wallEnds.length >= 4 ? wallEnds : floorPoints);
@@ -361,7 +618,7 @@ export function reconstruct(rawPoints, options = {}) {
     createdAt: new Date().toISOString(),
     units: 'metres',
     floorY, ceilingY, height,
-    walls, openings, floorPolygon,
+    walls, openings, floorPolygon, regularization,
     floorArea: polygonArea(floorPolygon),
     bounds: points.length ? {
       minX: Math.min(...xs), maxX: Math.max(...xs),
@@ -451,15 +708,43 @@ function addBox(vertices, faces, x1, z1, x2, z2, y0, y1, thickness = 0.12) {
 export function makeOBJ(model) {
   const { walls, openings } = active(model);
   const vertices = [], faces = [];
-  for (const w of walls) addBox(vertices, faces, w.x1, w.z1, w.x2, w.z2, model.floorY, model.ceilingY);
-  for (const o of openings) {
-    if (o.sillHeight > 0.05) {
-      addBox(vertices, faces, o.x1, o.z1, o.x2, o.z2, model.floorY, model.floorY + o.sillHeight);
+
+  for (const wall of walls) {
+    const dx = wall.x2 - wall.x1, dz = wall.z2 - wall.z1;
+    const length = Math.hypot(dx, dz) || 1;
+    const ux = dx / length, uz = dz / length;
+    const wallOpenings = openings
+      .filter(o => o.wallId === wall.id && Number.isFinite(o.wallT0) && Number.isFinite(o.wallT1))
+      .sort((a, b) => a.wallT0 - b.wallT0);
+    const pointAt = t => [wall.x1 + ux * t, wall.z1 + uz * t];
+
+    if (!wallOpenings.length) {
+      addBox(vertices, faces, wall.x1, wall.z1, wall.x2, wall.z2, model.floorY, model.ceilingY);
+      continue;
     }
-    if (model.floorY + o.headerHeight < model.ceilingY - 0.03) {
-      addBox(vertices, faces, o.x1, o.z1, o.x2, o.z2, model.floorY + o.headerHeight, model.ceilingY);
+    let cursor = 0;
+    for (const opening of wallOpenings) {
+      if (opening.wallT0 > cursor + 0.02) {
+        const [x1, z1] = pointAt(cursor);
+        const [x2, z2] = pointAt(opening.wallT0);
+        addBox(vertices, faces, x1, z1, x2, z2, model.floorY, model.ceilingY);
+      }
+      const [ox1, oz1] = pointAt(opening.wallT0);
+      const [ox2, oz2] = pointAt(opening.wallT1);
+      if (opening.sillHeight > 0.05) {
+        addBox(vertices, faces, ox1, oz1, ox2, oz2, model.floorY, model.floorY + opening.sillHeight);
+      }
+      if (model.floorY + opening.headerHeight < model.ceilingY - 0.03) {
+        addBox(vertices, faces, ox1, oz1, ox2, oz2, model.floorY + opening.headerHeight, model.ceilingY);
+      }
+      cursor = Math.max(cursor, opening.wallT1);
+    }
+    if (cursor < length - 0.02) {
+      const [x1, z1] = pointAt(cursor);
+      addBox(vertices, faces, x1, z1, wall.x2, wall.z2, model.floorY, model.ceilingY);
     }
   }
+
   // Floor and ceiling as triangle fans.
   const poly = model.floorPolygon || [];
   if (poly.length >= 3) {
