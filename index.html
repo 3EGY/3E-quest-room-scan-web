@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>مسح غرفة Quest وتحويلها لرسم معماري</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>مسح الغرفة من متصفح Quest</h1>
+      <p>نموذج أولي مستقل عن Scene Model: يجمع نقاط العمق وHit Test أثناء الحركة، ثم يستخرج الحوائط والأبواب والشبابيك والأرضية والسقف ويصدّر رسمًا معماريًا 2D و3D.</p>
+      <p id="support" class="notice">جارٍ فحص دعم WebXR…</p>
+    </header>
+
+    <section class="panel controls">
+      <button id="startXr" class="primary">بدء المسح في Quest</button>
+      <button id="demo">تجربة غرفة افتراضية</button>
+      <button id="process">معالجة النقاط</button>
+      <button id="clear">مسح البيانات</button>
+      <label>أقصى عمق
+        <input id="maxDepth" type="range" min="2" max="8" step="0.5" value="6">
+        <span id="maxDepthValue">6 م</span>
+      </label>
+    </section>
+
+    <section class="layout">
+      <div class="panel">
+        <h2>المسقط الأفقي</h2>
+        <canvas id="plan" width="900" height="680"></canvas>
+        <div class="row">
+          <button id="addWall">إضافة حائط بنقرتين على المسقط</button>
+          <span id="editHint"></span>
+        </div>
+      </div>
+
+      <aside class="panel">
+        <h2>النتيجة</h2>
+        <div id="stats">لا توجد بيانات بعد.</div>
+        <h3>العناصر المكتشفة</h3>
+        <div id="elements" class="elements"></div>
+        <h3>التصدير</h3>
+        <div class="exports">
+          <button data-export="dxf">DXF</button>
+          <button data-export="svg">SVG</button>
+          <button data-export="obj">OBJ 3D</button>
+          <button data-export="ply">PLY نقاط</button>
+          <button data-export="json">JSON مشروع</button>
+          <label class="fileButton">استيراد JSON
+            <input id="importJson" type="file" accept="application/json,.json" hidden>
+          </label>
+        </div>
+        <h3>سجل التشغيل</h3>
+        <pre id="log"></pre>
+      </aside>
+    </section>
+
+    <section class="panel">
+      <h2>طريقة المسح</h2>
+      <ol>
+        <li>افتح الصفحة من متصفح Quest عبر HTTPS، مثل GitHub Pages.</li>
+        <li>اضغط «بدء المسح في Quest» ووافق على إذن البيانات المكانية/العمق إن ظهر.</li>
+        <li>لف ببطء حول الغرفة وانظر للأرضية والسقف وأركان الحوائط والفتحات. مرّر الكنترولر أيضًا على الحوائط والفتحات؛ نقاط Hit Test تساعد المعالجة.</li>
+        <li>الزناد يوقف/يستأنف جمع النقاط. اخرج من جلسة XR عند الانتهاء، وستتم المعالجة تلقائيًا.</li>
+        <li>راجع المسقط، احذف العناصر الخاطئة أو أضف حائطًا يدويًا، ثم صدّر DXF أو OBJ.</li>
+      </ol>
+      <p class="notice">هذه نسخة بحثية أولى: الفتحات والحوائط استنتاج من سحابة نقاط، وليست قياسًا مساحيًا معتمدًا. قارن أبعادًا معلومة بشريط قياس أو ليزر قبل استخدامها في مشروع حقيقي.</p>
+      <canvas id="glCanvas" width="640" height="360"></canvas>
+    </section>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
