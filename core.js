@@ -92,11 +92,16 @@ function classifyGap(points, line, t0, t1, floorY, ceilingY) {
 }
 
 export function detectWalls(points, floorY, ceilingY) {
-  const candidates = points.filter(p => p[1] > floorY + 0.32 && p[1] < ceilingY - 0.22);
+  let candidates = points.filter(p => p[1] > floorY + 0.32 && p[1] < ceilingY - 0.22);
+  // Bound Hough-transform work so returning from XR cannot freeze the page.
+  if (candidates.length > 22000) {
+    const stride = Math.ceil(candidates.length / 22000);
+    candidates = candidates.filter((_, i) => i % stride === 0);
+  }
   if (candidates.length < 80) return { walls: [], openings: [], candidateCount: candidates.length };
 
   // Hough transform over vertical planes projected to XZ.
-  const thetaSteps = 180;
+  const thetaSteps = 90;
   const rhoBin = 0.05;
   const bins = new Map();
   const trig = [];
@@ -122,7 +127,7 @@ export function detectWalls(points, floorY, ceilingY) {
   const minSupport = Math.max(45, candidates.length * 0.012);
   const peaks = [];
   for (const peak of ranked) {
-    if (peak.count < minSupport || peaks.length >= 28) break;
+    if (peak.count < minSupport || peaks.length >= 18) break;
     const suppressed = peaks.some(q => {
       const dTheta = angleDiff180(peak.theta, q.theta);
       if (dTheta > 0.07) return false;

@@ -1,7 +1,7 @@
 import {
   reconstruct, syntheticRoom, voxelDownsample,
   makeDXF, makeSVG, makeOBJ, makePLY
-} from './core.js';
+} from './core.js?v=0.2';
 
 const $ = id => document.getElementById(id);
 const planCanvas = $('plan');
@@ -9,6 +9,8 @@ const planCtx = planCanvas.getContext('2d');
 const glCanvas = $('glCanvas');
 
 let points = [];
+const liveVoxels = new Map();
+const LIVE_VOXEL_SIZE = 0.05;
 let model = null;
 let scanning = true;
 let addWallMode = false;
@@ -35,13 +37,29 @@ function download(name, content, type = 'text/plain') {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function materializeLivePoints() {
+  const confirmed = [];
+  const all = [];
+  for (const cell of liveVoxels.values()) {
+    const point = [cell[0] / cell[3], cell[1] / cell[3], cell[2] / cell[3]];
+    all.push(point);
+    if (cell[3] >= 2) confirmed.push(point);
+  }
+  return confirmed.length >= 300 ? confirmed : all;
+}
+function syncPointsFromLive() {
+  if (liveVoxels.size) points = materializeLivePoints();
+}
+
 function processPoints() {
+  syncPointsFromLive();
   if (points.length < 100) {
     log(`Not enough points to process: ${points.length}`);
     return;
   }
   const started = performance.now();
-  model = reconstruct(points, { voxelSize: 0.045 });
+  const input = points.length > 45000 ? voxelDownsample(points, 0.065) : points;
+  model = reconstruct(input, { voxelSize: 0.055 });
   log(`Processed ${points.length} points in ${Math.round(performance.now() - started)} ms: ` +
       `${model.walls.length} walls, ${model.openings.length} openings, height ${model.height.toFixed(2)} m`);
   renderAll();
@@ -189,13 +207,14 @@ planCanvas.addEventListener('click', event => {
 });
 
 $('demo').onclick = () => {
+  liveVoxels.clear();
   points = syntheticRoom();
   log(`Loaded synthetic room: ${points.length} points`);
   processPoints();
 };
 $('process').onclick = processPoints;
 $('clear').onclick = () => {
-  points = []; model = null; addWallFirstPoint = null;
+  points = []; liveVoxels.clear(); model = null; addWallFirstPoint = null;
   renderAll();
   log('Cleared scan data');
 };
@@ -209,6 +228,7 @@ $('maxDepth').oninput = e => { $('maxDepthValue').textContent = `${e.target.valu
 
 document.querySelectorAll('[data-export]').forEach(button => {
   button.onclick = () => {
+    syncPointsFromLive();
     const kind = button.dataset.export;
     if (kind === 'ply') {
       if (!points.length) return log('No points to export');
@@ -231,6 +251,7 @@ $('importJson').onchange = async event => {
   if (!file) return;
   try {
     const data = JSON.parse(await file.text());
+    liveVoxels.clear();
     points = Array.isArray(data.points) ? data.points : [];
     model = data.model || null;
     if (!model && points.length) processPoints(); else renderAll();
@@ -242,8 +263,8 @@ $('importJson').onchange = async event => {
 
 // ---------------- WebXR capture ----------------
 
-const gl = glCanvas.getContext('webgl2', { alpha: true, antialias: true, xrCompatible: true }) ||
-           glCanvas.getContext('webgl', { alpha: true, antialias: true, xrCompatible: true });
+const gl = glCanvas.getContext('webgl2', { alpha: true, antialias: false, xrCompatible: true }) ||
+           glCanvas.getContext('webgl', { alpha: true, antialias: false, xrCompatible: true });
 const isWebGL2 = !!window.WebGL2RenderingContext && gl instanceof WebGL2RenderingContext;
 
 function compileShader(type, source) {
@@ -271,7 +292,8 @@ let pointsBuffer = null;
 let depthPrograms = {};
 let depthFramebuffer = null;
 let depthColourTexture = null;
-const DEPTH_GRID = 72;
+const DEPTH_GRID = 48;
+let quadBuffer = null;
 
 function initGL() {
   if (!gl) throw new Error('WebGL is not available');
@@ -285,6 +307,10 @@ function initGL() {
     precision mediump float;
     void main() { gl_FragColor = vec4(0.05, 0.85, 0.95, 0.85); }`);
   pointsBuffer = gl.createBuffer();
+  quadBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, null);
 
   if (!isWebGL2) return;
   const vertex = `#version 300 es
@@ -298,17 +324,15 @@ function initGL() {
     precision highp float;
     in vec2 vUv;
     out vec4 outColour;
-    uniform mat4 uvTransform;
     uniform int formatMode; // 0 unsigned-short, 1 luminance-alpha, 2 float32
     uniform float rawToMeters;
     uniform float depthNear;
-    vec4 packDepth(float z) {
+    vec4 packDepth(float z, float raw) {
       if (!(z > 0.05) || z > 12.0) return vec4(0.0);
-      float v = clamp(z / 12.0, 0.0, 1.0) * 16777215.0;
-      float r = floor(v / 65536.0);
-      float g = floor((v - r * 65536.0) / 256.0);
-      float b = v - r * 65536.0 - g * 256.0;
-      return vec4(r / 255.0, g / 255.0, b / 255.0, 1.0);
+      float v = clamp(z / 12.0, 0.0, 1.0) * 65535.0;
+      float r = floor(v / 256.0);
+      float g = v - r * 256.0;
+      return vec4(r / 255.0, g / 255.0, clamp(raw, 0.0, 1.0), 1.0);
     }
     float convertDepth(vec4 texel) {
       if (formatMode == 0) {
@@ -325,29 +349,27 @@ function initGL() {
       }
       return texel.r * rawToMeters;
     }`;
-  depthPrograms.array = makeProgram(vertex, `#version 300 es
+  const depthMain = samplerDecl => `#version 300 es
     ${fragmentCommon}
-    uniform highp sampler2DArray depthTexture;
+    ${samplerDecl}
+    uniform ivec2 depthSize;
+    uniform int gridSize;
     uniform int imageIndex;
     void main() {
-      vec2 normView = vec2(vUv.x, 1.0 - vUv.y);
-      vec2 uv = (uvTransform * vec4(normView, 0.0, 1.0)).xy;
-      if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
-        outColour = vec4(0.0); return;
-      }
-      outColour = packDepth(convertDepth(texture(depthTexture, vec3(uv, float(imageIndex)))));
-    }`);
-  depthPrograms.plane = makeProgram(vertex, `#version 300 es
-    ${fragmentCommon}
-    uniform highp sampler2D depthTexture;
-    void main() {
-      vec2 normView = vec2(vUv.x, 1.0 - vUv.y);
-      vec2 uv = (uvTransform * vec4(normView, 0.0, 1.0)).xy;
-      if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
-        outColour = vec4(0.0); return;
-      }
-      outColour = packDepth(convertDepth(texture(depthTexture, uv)));
-    }`);
+      // texelFetch avoids filtering an external depth texture. Row 0 of the
+      // Quest depth texture is the bottom of the view, matching FragCoord.
+      ivec2 outCoord = ivec2(gl_FragCoord.xy);
+      ivec2 texelCoord = ivec2((vec2(outCoord) + 0.5) / float(gridSize) * vec2(depthSize));
+      texelCoord = clamp(texelCoord, ivec2(0), depthSize - ivec2(1));
+      vec4 texel = FETCH_TEXEL;
+      outColour = packDepth(convertDepth(texel), texel.r);
+    }`;
+  depthPrograms.array = makeProgram(vertex,
+    depthMain('uniform highp sampler2DArray depthTexture;')
+      .replace('FETCH_TEXEL', 'texelFetch(depthTexture, ivec3(texelCoord, imageIndex), 0)'));
+  depthPrograms.plane = makeProgram(vertex,
+    depthMain('uniform highp sampler2D depthTexture;')
+      .replace('FETCH_TEXEL', 'texelFetch(depthTexture, texelCoord, 0)'));
 
   depthColourTexture = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, depthColourTexture);
@@ -418,12 +440,14 @@ let lastHitCapture = 0;
 let lastPointUpload = 0;
 let depthDiagnosticLogged = false;
 
-function addPoint(p) {
-  if (!p.every(Number.isFinite)) return;
-  points.push(p);
-  if (points.length > 180000) {
-    points = voxelDownsample(points, 0.04);
-    log(`Compacted point cloud to ${points.length} points`);
+function addPoint(p, weight = 1) {
+  if (!p.every(Number.isFinite) || liveVoxels.size > 70000) return;
+  const key = `${Math.floor(p[0] / LIVE_VOXEL_SIZE)},${Math.floor(p[1] / LIVE_VOXEL_SIZE)},${Math.floor(p[2] / LIVE_VOXEL_SIZE)}`;
+  const cell = liveVoxels.get(key);
+  if (cell) {
+    cell[0] += p[0] * weight; cell[1] += p[1] * weight; cell[2] += p[2] * weight; cell[3] += weight;
+  } else {
+    liveVoxels.set(key, [p[0] * weight, p[1] * weight, p[2] * weight, weight]);
   }
 }
 
@@ -460,15 +484,18 @@ function captureCpuDepth(frame, view) {
   return added;
 }
 
+let depthCaptureCount = 0;
 function captureGpuDepth(view) {
   if (!isWebGL2 || !xrBinding?.getDepthInformation) return 0;
   const info = xrBinding.getDepthInformation(view);
   if (!info?.texture) return 0;
   if (!depthDiagnosticLogged) {
     depthDiagnosticLogged = true;
+    const uv = info.normDepthBufferFromNormView?.matrix;
     log(`Depth info: textureType=${info.textureType || 'unknown'}, imageIndex=${info.imageIndex}, ` +
-        `${info.width}x${info.height}, rawToMeters=${info.rawValueToMeters}, ` +
+        `${info.width}x${info.height}, rawToMeters=${info.rawValueToMeters}, depthNear=${info.depthNear}, ` +
         `format=${xrSession.depthDataFormat}, usage=${xrSession.depthUsage}`);
+    if (uv) log(`Depth uvTransform: ${[...uv].map(v => Number(v).toFixed(3)).join(', ')}`);
   }
   const isArray = info.textureType === 'texture-array' || info.imageIndex !== undefined;
   const program = isArray ? depthPrograms.array : depthPrograms.plane;
@@ -477,49 +504,62 @@ function captureGpuDepth(view) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, depthFramebuffer);
   gl.viewport(0, 0, DEPTH_GRID, DEPTH_GRID);
   gl.disable(gl.DEPTH_TEST);
+  gl.disable(gl.BLEND);
   gl.useProgram(program);
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(isArray ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D, info.texture);
   gl.uniform1i(gl.getUniformLocation(program, 'depthTexture'), 0);
-  if (isArray) gl.uniform1i(gl.getUniformLocation(program, 'imageIndex'), info.imageIndex || 0);
+  gl.uniform1i(gl.getUniformLocation(program, 'imageIndex'), info.imageIndex || 0);
+  gl.uniform2i(gl.getUniformLocation(program, 'depthSize'), info.width || 320, info.height || 320);
+  gl.uniform1i(gl.getUniformLocation(program, 'gridSize'), DEPTH_GRID);
   const formatMode = xrSession.depthDataFormat === 'luminance-alpha' ? 1 :
                      xrSession.depthDataFormat === 'float32' ? 2 : 0;
   gl.uniform1i(gl.getUniformLocation(program, 'formatMode'), formatMode);
   gl.uniform1f(gl.getUniformLocation(program, 'rawToMeters'), info.rawValueToMeters ?? 1);
-  gl.uniform1f(gl.getUniformLocation(program, 'depthNear'), xrSession.renderState.depthNear || 0.1);
-  const uvMatrix = info.normDepthBufferFromNormView?.matrix ||
-    new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
-  gl.uniformMatrix4fv(gl.getUniformLocation(program, 'uvTransform'), false, uvMatrix);
-
-  const quad = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, quad);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+  gl.uniform1f(gl.getUniformLocation(program, 'depthNear'), info.depthNear || xrSession.renderState.depthNear || 0.1);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   const pixels = new Uint8Array(DEPTH_GRID * DEPTH_GRID * 4);
   gl.readPixels(0, 0, DEPTH_GRID, DEPTH_GRID, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-  gl.deleteBuffer(quad);
+
+  // Restore every piece of GL state touched above before XR rendering.
+  gl.disableVertexAttribArray(0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  gl.bindTexture(isArray ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.enable(gl.DEPTH_TEST);
 
   const depths = new Float32Array(DEPTH_GRID * DEPTH_GRID);
+  const rawValues = [];
   for (let i = 0; i < depths.length; i++) {
     const o = i * 4;
-    depths[i] = pixels[o + 3] ? ((pixels[o] << 16) | (pixels[o + 1] << 8) | pixels[o + 2]) / 16777215 * 12 : 0;
+    depths[i] = pixels[o + 3] ? ((pixels[o] << 8) | pixels[o + 1]) / 65535 * 12 : 0;
+    if (pixels[o + 3]) rawValues.push(pixels[o + 2] / 255);
+  }
+  depthCaptureCount++;
+  if (depthCaptureCount === 1 || depthCaptureCount === 10) {
+    const sorted = [...depths].filter(d => d > 0).sort((a, b) => a - b);
+    const rawSorted = rawValues.sort((a, b) => a - b);
+    const pick = (arr, q) => arr.length ? arr[Math.floor(q * (arr.length - 1))].toFixed(3) : 'none';
+    log(`Depth capture ${depthCaptureCount}: valid=${sorted.length}/${depths.length}, ` +
+        `z p10/p50/p90=${pick(sorted, .1)}/${pick(sorted, .5)}/${pick(sorted, .9)} m, ` +
+        `raw p10/p50/p90=${pick(rawSorted, .1)}/${pick(rawSorted, .5)}/${pick(rawSorted, .9)}`);
   }
   const maxDepth = Number($('maxDepth').value);
   let added = 0;
   for (let y = 0; y < DEPTH_GRID; y++) {
     for (let x = 0; x < DEPTH_GRID; x++) {
       const d = depths[y * DEPTH_GRID + x];
-      if (!(d > 0.3 && d < maxDepth)) continue;
-      // Reject depth discontinuities, which create flying points at edges.
+      if (!(d > 0.35 && d < maxDepth)) continue;
       const neighbours = [
         depths[y * DEPTH_GRID + Math.max(0, x - 1)],
         depths[y * DEPTH_GRID + Math.min(DEPTH_GRID - 1, x + 1)],
         depths[Math.max(0, y - 1) * DEPTH_GRID + x],
         depths[Math.min(DEPTH_GRID - 1, y + 1) * DEPTH_GRID + x]
       ].filter(v => v > 0);
-      if (neighbours.some(v => Math.abs(v - d) > 0.38)) continue;
+      if (neighbours.length < 2 || neighbours.some(v => Math.abs(v - d) > 0.32)) continue;
       const u = (x + 0.5) / DEPTH_GRID;
       const vTop = 1 - (y + 0.5) / DEPTH_GRID;
       const p = unprojectDepth(view, u, vTop, d);
@@ -557,7 +597,7 @@ function captureHitTests(frame) {
     const pose = results[0].getPose(xrRefSpace);
     if (pose) {
       const p = pose.transform.position;
-      addPoint([p.x, p.y, p.z]);
+      addPoint([p.x, p.y, p.z], 3);
       added++;
     }
   }
@@ -565,14 +605,42 @@ function captureHitTests(frame) {
 }
 
 function uploadPointCloud(time) {
-  if (time - lastPointUpload < 700) return;
+  if (time - lastPointUpload < 1000) return;
   lastPointUpload = time;
-  const sample = voxelDownsample(points, 0.07).slice(0, 30000);
+  // Only confirmed voxels are displayed. Stride sampling keeps the whole
+  // room visible instead of showing only the oldest points.
+  const confirmed = [];
+  for (const cell of liveVoxels.values()) {
+    if (cell[3] >= 2) confirmed.push([cell[0] / cell[3], cell[1] / cell[3], cell[2] / cell[3]]);
+  }
+  const maxDisplay = 14000;
+  const stride = Math.max(1, Math.ceil(confirmed.length / maxDisplay));
+  const sample = confirmed.filter((_, i) => i % stride === 0);
   const data = new Float32Array(sample.length * 3);
   sample.forEach((p, i) => data.set(p, i * 3));
   gl.bindBuffer(gl.ARRAY_BUFFER, pointsBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, null);
   pointsBuffer.count = sample.length;
+}
+
+let lastCapturePose = null;
+function shouldCaptureDepth(pose, time) {
+  if (time - lastDepthCapture < 300) return false;
+  const pos = pose.transform.position;
+  const ori = pose.transform.orientation;
+  if (!lastCapturePose || time - lastDepthCapture > 1200) {
+    lastCapturePose = { x: pos.x, y: pos.y, z: pos.z, qx: ori.x, qy: ori.y, qz: ori.z, qw: ori.w };
+    return true;
+  }
+  const moved = Math.hypot(pos.x - lastCapturePose.x, pos.y - lastCapturePose.y, pos.z - lastCapturePose.z);
+  const dot = Math.abs(ori.x * lastCapturePose.qx + ori.y * lastCapturePose.qy +
+                       ori.z * lastCapturePose.qz + ori.w * lastCapturePose.qw);
+  if (moved > 0.035 || dot < 0.9993) {
+    lastCapturePose = { x: pos.x, y: pos.y, z: pos.z, qx: ori.x, qy: ori.y, qz: ori.z, qw: ori.w };
+    return true;
+  }
+  return false;
 }
 
 function onXRFrame(time, frame) {
@@ -581,20 +649,19 @@ function onXRFrame(time, frame) {
   const pose = frame.getViewerPose(xrRefSpace);
   if (!pose) return;
 
-  if (scanning && time - lastDepthCapture > 150) {
+  if (scanning && shouldCaptureDepth(pose, time)) {
     lastDepthCapture = time;
     try {
       const view = pose.views[0];
       const added = session.depthUsage === 'cpu-optimized'
         ? captureCpuDepth(frame, view)
         : captureGpuDepth(view);
-      if (added && points.length % 5000 < added) log(`Scanning… ${points.length} points`);
     } catch (error) {
       log(`Depth capture error: ${error.message}`);
       scanning = false;
     }
   }
-  if (scanning && time - lastHitCapture > 60) {
+  if (scanning && time - lastHitCapture > 100) {
     lastHitCapture = time;
     try { captureHitTests(frame); } catch (error) { log(`Hit-test error: ${error.message}`); }
   }
@@ -619,6 +686,8 @@ function onXRFrame(time, frame) {
     gl.uniformMatrix4fv(gl.getUniformLocation(pointsProgram, 'mvp'), false, mvp);
     if (pointsBuffer.count) gl.drawArrays(gl.POINTS, 0, pointsBuffer.count);
   }
+  gl.disableVertexAttribArray(positionLocation);
+  gl.bindBuffer(gl.ARRAY_BUFFER, null);
 }
 
 async function startXR() {
@@ -640,6 +709,12 @@ async function startXR() {
     });
     scanning = true;
     depthDiagnosticLogged = false;
+    depthCaptureCount = 0;
+    lastCapturePose = null;
+    lastDepthCapture = 0;
+    if (!liveVoxels.size && points.length) {
+      for (const point of points) addPoint(point, 2);
+    }
     log(`XR session started. Features: ${(xrSession.enabledFeatures || []).join(', ') || 'unknown'}`);
     log(`Depth usage=${xrSession.depthUsage || 'none'}, format=${xrSession.depthDataFormat || 'none'}`);
 
@@ -647,19 +722,38 @@ async function startXR() {
     catch { xrRefSpace = await xrSession.requestReferenceSpace('local'); }
 
     xrBinding = window.XRWebGLBinding ? new XRWebGLBinding(xrSession, gl) : null;
-    const baseLayer = new XRWebGLLayer(xrSession, gl, { alpha: true, antialias: true });
-    await xrSession.updateRenderState({ baseLayer, depthNear: 0.1, depthFar: 30 });
+    const baseLayer = new XRWebGLLayer(xrSession, gl, { alpha: true, antialias: false });
+    await xrSession.updateRenderState({ baseLayer, depthNear: 0.1 });
 
     await refreshHitSources();
     xrSession.addEventListener('inputsourceschange', refreshHitSources);
     xrSession.addEventListener('select', () => {
       scanning = !scanning;
-      log(scanning ? 'Scanning resumed' : `Scanning paused at ${points.length} points`);
+      log(scanning ? 'Scanning resumed' : `Scanning paused at ${liveVoxels.size} voxels`);
+    });
+    xrSession.addEventListener('squeeze', () => {
+      log('Grip pressed: ending XR session');
+      xrSession?.end();
     });
     xrSession.addEventListener('end', () => {
-      log(`XR session ended with ${points.length} points`);
+      const endedSession = xrSession;
       xrSession = null;
-      processPoints();
+      xrBinding = null;
+      for (const source of hitSources) source.cancel?.();
+      hitSources = [];
+      syncPointsFromLive();
+      log(`XR session ended: ${liveVoxels.size} voxels, ${points.length} confirmed points`);
+      $('support').textContent = 'انتهى المسح. جارٍ تجهيز المسقط…';
+      // Let the browser restore the 2D page before reconstruction starts.
+      setTimeout(() => {
+        try {
+          processPoints();
+          $('support').textContent = 'اكتملت المعالجة. راجع المسقط والسجل ثم صدّر النتيجة.';
+        } catch (error) {
+          log(`Processing failed: ${error.stack || error.message}`);
+          $('support').textContent = 'حدث خطأ أثناء المعالجة؛ النقاط محفوظة ويمكن تصدير JSON.';
+        }
+      }, 80);
     });
     xrSession.requestAnimationFrame(onXRFrame);
   } catch (error) {
@@ -668,6 +762,11 @@ async function startXR() {
   }
 }
 
+glCanvas.addEventListener('webglcontextlost', event => {
+  event.preventDefault();
+  log('WebGL context lost');
+  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.2.';
+});
 $('startXr').onclick = startXR;
 
 (async () => {
@@ -688,5 +787,5 @@ $('startXr').onclick = startXR;
     }
   }
   drawPlan();
-  log(`Ready. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
+  log(`Ready v0.2. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
 })();
