@@ -10,7 +10,7 @@
   <main>
     <header>
       <h1>مسح الغرفة من متصفح Quest</h1>
-      <p><b>إصدار 0.4.3 — بث مستمر للأشعة، نحت الفراغات والأبواب، تثبيت الحوائط أثناء المسح، وإضافة غرف</b></p>
+      <p><b>إصدار 0.4.4 — بث مستمر للأشعة، نحت الفراغات والأبواب، تثبيت الحوائط أثناء المسح، وإضافة غرف</b></p>
       <p>نموذج أولي مستقل عن Scene Model: يجمع نقاط العمق وHit Test أثناء الحركة، ثم يستخرج الحوائط والأبواب والشبابيك والأرضية والسقف ويصدّر رسمًا معماريًا 2D و3D.</p>
       <p id="support" class="notice">جارٍ فحص دعم WebXR…</p>
     </header>
@@ -20,8 +20,8 @@
       <button id="demo">تجربة غرفة افتراضية</button>
       <button id="process">معالجة النقاط</button>
       <button id="clear">مسح البيانات</button>
-      <label><input id="enableHud" type="checkbox"> HUD داخل النظارة</label>
-      <label><input id="enableLive" type="checkbox" checked> إعادة بناء حية</label>
+      <label><input id="enableHud" type="checkbox" disabled> HUD داخل النظارة (معطّل في نسخة التشخيص)</label>
+      <label><input id="enableLive" type="checkbox"> إعادة بناء حية</label>
       <label><input id="enableCarving" type="checkbox" checked> نحت الفراغات</label>
       <label>أقصى عمق
         <input id="maxDepth" type="range" min="2" max="8" step="0.5" value="6">
@@ -83,6 +83,6 @@
       <canvas id="glCanvas" width="640" height="360"></canvas>
     </section>
   </main>
-  <script type="module" src="app.js?v=0.4.3"></script>
+  <script type="module" src="app.js?v=0.4.4"></script>
 </body>
 </html>

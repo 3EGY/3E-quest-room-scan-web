@@ -1,7 +1,7 @@
 import {
   reconstruct, syntheticRoom, voxelDownsample, OccupancyGrid, roomCompleteness,
   makeDXF, makeSVG, makeOBJ, makePLY
-} from './core.js?v=0.4.3';
+} from './core.js?v=0.4.4';
 
 const $ = id => document.getElementById(id);
 const planCanvas = $('plan');
@@ -338,43 +338,17 @@ let quadBuffer = null;
 
 function initGL() {
   if (!gl) throw new Error('WebGL is not available');
-  if (pointsProgram) return;
   pointsProgram = makeProgram(`
     attribute vec3 position;
-    attribute vec3 colour;
-    varying vec3 vColour;
     uniform mat4 mvp;
     void main() {
-      vColour = colour;
       gl_Position = mvp * vec4(position, 1.0);
       gl_PointSize = 3.0;
     }`, `
     precision mediump float;
-    varying vec3 vColour;
-    void main() { gl_FragColor = vec4(vColour, 0.9); }`);
+    void main() { gl_FragColor = vec4(0.05, 0.9, 0.55, 0.9); }`);
   pointsBuffer = gl.createBuffer(); pointsBuffer.count = 0;
   wallBuffer = gl.createBuffer(); wallBuffer.count = 0;
-  hudProgram = makeProgram(`
-    attribute vec2 position;
-    varying vec2 vUv;
-    void main() {
-      vUv = position * 0.5 + 0.5;
-      gl_Position = vec4(position.x * 0.72 - 0.24, position.y * 0.34 - 0.62, -0.1, 1.0);
-    }`, `
-    precision mediump float;
-    varying vec2 vUv;
-    uniform sampler2D hudTexture;
-    void main() { gl_FragColor = texture2D(hudTexture, vUv); }`);
-  hudCanvas = document.createElement('canvas');
-  hudCanvas.width = 512; hudCanvas.height = 256;
-  hudCtx = hudCanvas.getContext('2d');
-  hudTexture = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, hudTexture);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.bindTexture(gl.TEXTURE_2D, null);
   quadBuffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
@@ -689,16 +663,12 @@ function uploadPointCloud(time) {
   const stride = Math.max(1, Math.ceil(cells.length / maxDisplay));
   displayOffset = (displayOffset + 997) % stride;
   const sample = cells.filter((_, i) => i % stride === displayOffset || i >= cells.length - 4000);
-  const data = new Float32Array(sample.length * 6);
+  const data = new Float32Array(sample.length * 3);
   sample.forEach((cell, i) => {
-    const o = i * 6;
+    const o = i * 3;
     data[o] = cell.sum[0] / cell.hits;
     data[o + 1] = cell.sum[1] / cell.hits;
     data[o + 2] = cell.sum[2] / cell.hits;
-    const confirmed = cell.score >= 2.5;
-    data[o + 3] = confirmed ? 0.15 : 0.05;
-    data[o + 4] = confirmed ? 0.95 : 0.8;
-    data[o + 5] = confirmed ? 0.35 : 0.95;
   });
   gl.bindBuffer(gl.ARRAY_BUFFER, pointsBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
@@ -714,7 +684,7 @@ function uploadPointCloud(time) {
         [wall.x2, ceilingY, wall.z2], [wall.x1, ceilingY, wall.z1],
         [wall.x1, ceilingY, wall.z1], [wall.x1, floorY, wall.z1]
       ];
-      for (const point of corners) lineData.push(...point, ...colour);
+      for (const point of corners) lineData.push(...point);
     }
   };
   for (const room of savedRooms) addWallLines(room.model.walls, [0.25, 0.55, 1], room.model.floorY, room.model.ceilingY);
@@ -726,7 +696,7 @@ function uploadPointCloud(time) {
   gl.bindBuffer(gl.ARRAY_BUFFER, wallBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineData), gl.DYNAMIC_DRAW);
   gl.bindBuffer(gl.ARRAY_BUFFER, null);
-  wallBuffer.count = lineData.length / 6;
+  wallBuffer.count = lineData.length / 3;
 }
 
 function updateHud(time) {
@@ -765,8 +735,10 @@ let reconstructionWorker = null;
 let reconstructionBusy = false;
 let reconstructionId = 0;
 let lastReconstruction = 0;
-try {
-  reconstructionWorker = new Worker(new URL('./worker.js?v=0.4.3', import.meta.url), { type: 'module' });
+function ensureReconstructionWorker() {
+  if (reconstructionWorker) return;
+  try {
+  reconstructionWorker = new Worker(new URL('./worker.js?v=0.4.4', import.meta.url), { type: 'module' });
   reconstructionWorker.onmessage = event => {
     reconstructionBusy = false;
     if (event.data.error) { log(`Live reconstruction error: ${event.data.error}`); return; }
@@ -775,8 +747,9 @@ try {
     lockStableWalls(provisionalModel);
   };
   reconstructionWorker.onerror = error => { log(`Live reconstruction worker error: ${error.message}; falling back to main thread`); reconstructionWorker = null; reconstructionBusy = false; };
-} catch (error) {
-  log(`Live reconstruction worker unavailable: ${error.message}`);
+  } catch (error) {
+    log(`Live reconstruction worker unavailable: ${error.message}`);
+  }
 }
 
 function wallKey(wall) {
@@ -890,7 +863,7 @@ function onXRFrame(time, frame) {
     lastHitCapture = time;
     try { captureHitTests(frame); } catch (error) { log(`Hit-test error: ${error.message}`); }
   }
-  if (scanning && $('enableLive')?.checked !== false) requestLiveReconstruction(time);
+  if (scanning && $('enableLive')?.checked) { ensureReconstructionWorker(); requestLiveReconstruction(time); }
 
   try { uploadPointCloud(time); } catch (error) { log(`Point upload error: ${error.message}`); }
   if ($('enableHud')?.checked) { try { updateHud(time); } catch (error) { log(`HUD error: ${error.message}`); $('enableHud').checked = false; } }
@@ -901,8 +874,7 @@ function onXRFrame(time, frame) {
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.useProgram(pointsProgram);
   const positionLocation = gl.getAttribLocation(pointsProgram, 'position');
-  const colourLocation = gl.getAttribLocation(pointsProgram, 'colour');
-  const mvpLocation = gl.getUniformLocation(pointsProgram, 'mvp');
+    const mvpLocation = gl.getUniformLocation(pointsProgram, 'mvp');
   for (const view of pose.views) {
     const viewport = baseLayer.getViewport(view);
     gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
@@ -915,47 +887,26 @@ function onXRFrame(time, frame) {
       if (!buffer.count) continue;
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
       gl.enableVertexAttribArray(positionLocation);
-      gl.vertexAttribPointer(positionLocation, 3, gl.FLOAT, false, 24, 0);
-      gl.enableVertexAttribArray(colourLocation);
-      gl.vertexAttribPointer(colourLocation, 3, gl.FLOAT, false, 24, 12);
+      gl.vertexAttribPointer(positionLocation, 3, gl.FLOAT, false, 0, 0);
       gl.drawArrays(mode, 0, buffer.count);
     }
 
-    // Head-locked HUD: room, completeness, locked walls and next action.
-    if (!$('enableHud')?.checked || !hudProgram || !hudTexture) continue;
-    gl.disable(gl.DEPTH_TEST);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    gl.useProgram(hudProgram);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, hudTexture);
-    gl.uniform1i(gl.getUniformLocation(hudProgram, 'hudTexture'), 0);
-    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
-    const hudPosition = gl.getAttribLocation(hudProgram, 'position');
-    gl.enableVertexAttribArray(hudPosition);
-    gl.vertexAttribPointer(hudPosition, 2, gl.FLOAT, false, 0, 0);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.disableVertexAttribArray(hudPosition);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    gl.disable(gl.BLEND);
-    gl.enable(gl.DEPTH_TEST);
-    gl.useProgram(pointsProgram);
   }
   if (positionLocation >= 0) gl.disableVertexAttribArray(positionLocation);
-  if (colourLocation >= 0) gl.disableVertexAttribArray(colourLocation);
   gl.bindBuffer(gl.ARRAY_BUFFER, null);
 }
 
 async function startXR() {
+  let step = 'checking WebXR';
   try {
     if (!window.isSecureContext) throw new Error('WebXR requires HTTPS or localhost');
     if (!navigator.xr) throw new Error('navigator.xr is not available in this browser');
-    initGL();
-    if (gl.makeXRCompatible) await gl.makeXRCompatible();
+    step = 'initializing WebGL'; initGL();
+    step = 'making WebGL XR compatible'; if (gl.makeXRCompatible) await gl.makeXRCompatible();
     const supported = await navigator.xr.isSessionSupported('immersive-ar');
     if (!supported) throw new Error('immersive-ar is not supported on this device/browser');
 
-    log('Requesting immersive-ar session with depth sensing…');
+    step = 'requesting immersive-ar session'; log('Requesting immersive-ar session with depth sensing…');
     try {
       xrSession = await navigator.xr.requestSession('immersive-ar', {
         optionalFeatures: ['local-floor', 'hit-test', 'depth-sensing'],
@@ -982,14 +933,14 @@ async function startXR() {
     log(`XR session started. Features: ${(xrSession.enabledFeatures || []).join(', ') || 'unknown'}`);
     log(`Depth usage=${xrSession.depthUsage || 'none'}, format=${xrSession.depthDataFormat || 'none'}`);
 
-    try { xrRefSpace = await xrSession.requestReferenceSpace('local-floor'); }
+    step = 'requesting reference space'; try { xrRefSpace = await xrSession.requestReferenceSpace('local-floor'); }
     catch { xrRefSpace = await xrSession.requestReferenceSpace('local'); }
 
-    xrBinding = window.XRWebGLBinding ? new XRWebGLBinding(xrSession, gl) : null;
-    const baseLayer = new XRWebGLLayer(xrSession, gl, { alpha: true, antialias: false });
-    await xrSession.updateRenderState({ baseLayer, depthNear: 0.1 });
+    step = 'creating XRWebGLBinding'; xrBinding = window.XRWebGLBinding ? new XRWebGLBinding(xrSession, gl) : null;
+    step = 'creating XRWebGLLayer'; const baseLayer = new XRWebGLLayer(xrSession, gl, { alpha: true, antialias: false });
+    step = 'updating render state'; await xrSession.updateRenderState({ baseLayer, depthNear: 0.1 });
 
-    await refreshHitSources();
+    step = 'creating hit-test sources'; await refreshHitSources();
     xrSession.addEventListener('inputsourceschange', refreshHitSources);
     xrSession.addEventListener('select', () => {
       scanning = !scanning;
@@ -1026,8 +977,8 @@ async function startXR() {
     });
     xrSession.requestAnimationFrame(onXRFrame);
   } catch (error) {
-    log(`Could not start XR: ${error.name || ''} ${error.message}`);
-    alert(`تعذر بدء المسح: ${error.message}`);
+    log(`Could not start XR at step [${step}]: ${error.name || ''} ${error.message}`);
+    alert(`تعذر بدء المسح عند خطوة ${step}: ${error.name || ''} ${error.message}`);
   }
 }
 
@@ -1041,7 +992,7 @@ $('continueRoom').onclick = () => { $('workflow').hidden = true; startXR(); };
 $('finishSave').onclick = () => {
   syncPointsFromLive();
   const project = {
-    version: '0.4.3', savedAt: new Date().toISOString(),
+    version: '0.4.4', savedAt: new Date().toISOString(),
     points: voxelDownsample(points, 0.04), model, rooms: savedRooms, completeness
   };
   try { localStorage.setItem('quest-room-scan-project', JSON.stringify(project)); } catch {}
@@ -1052,7 +1003,7 @@ $('finishSave').onclick = () => {
 glCanvas.addEventListener('webglcontextlost', event => {
   event.preventDefault();
   log('WebGL context lost');
-  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.4.3.';
+  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.4.4.';
 });
 $('startXr').onclick = startXR;
 
@@ -1075,5 +1026,5 @@ $('startXr').onclick = startXR;
     }
   }
   drawPlan();
-  log(`Ready v0.4.3. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
+  log(`Ready v0.4.4. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
 })();
