@@ -471,7 +471,18 @@ export function detectWalls(points, floorY, ceilingY) {
       const expectedBins = Math.max(1, Math.ceil(length / 0.12));
       const occupiedBins = [...tBins.values()].filter(n => n >= 5).length;
       const occupancy = occupiedBins / expectedBins;
-      if (coverage < 0.4 || occupancy < 0.5) continue;
+      // A building wall reaches into the upper part of the room along most
+      // of its length (lintels count above doors/windows). Furniture fronts
+      // (sofa, counter, wardrobe base) only occupy low bins; the few high
+      // points where perpendicular walls cross the line must not rescue
+      // them, so measure high support per length bin, not overall.
+      const highY = floorY + (ceilingY - floorY) * 0.6;
+      const highBins = new Set();
+      for (const item of r.items) {
+        if (item.y > highY) highBins.add(Math.floor((item.t - r.t0) / 0.12));
+      }
+      const highOccupancy = highBins.size / expectedBins;
+      if (coverage < 0.4 || occupancy < 0.5 || highOccupancy < 0.28) continue;
       const score = r.items.length * (0.35 + coverage) * occupancy * Math.min(2, length);
       rawSegments.push({
         id: `wall-${wallId++}`,
@@ -481,6 +492,7 @@ export function detectWalls(points, floorY, ceilingY) {
         length,
         support: r.items.length,
         verticalCoverage: coverage,
+        highOccupancy,
         confidence: Math.min(0.96, 0.35 + coverage * 0.4 + Math.min(0.2, r.items.length / 2500)),
         score,
         angle: Math.atan2(dz, dx),
@@ -605,6 +617,54 @@ export function polygonArea(poly) {
   return Math.abs(area / 2);
 }
 
+// Area enclosed by the selected walls, by rasterizing the walls as
+// barriers and flood-filling the exterior. Unlike a convex hull this is
+// correct for L-shaped and other non-convex rooms. Returns null when the
+// walls do not enclose a region (a corner gap lets the fill leak), so the
+// caller can fall back to the hull estimate.
+export function enclosedArea(walls, cell = 0.05) {
+  const active = walls.filter(w => !w.deleted);
+  if (active.length < 3) return null;
+  const pad = 0.4;
+  const minX = Math.min(...active.flatMap(w => [w.x1, w.x2])) - pad;
+  const maxX = Math.max(...active.flatMap(w => [w.x1, w.x2])) + pad;
+  const minZ = Math.min(...active.flatMap(w => [w.z1, w.z2])) - pad;
+  const maxZ = Math.max(...active.flatMap(w => [w.z1, w.z2])) + pad;
+  const cols = Math.ceil((maxX - minX) / cell);
+  const rows = Math.ceil((maxZ - minZ) / cell);
+  if (cols * rows > 400000) return null;
+  const grid = new Uint8Array(cols * rows); // 0 free, 1 wall, 2 exterior
+  for (const w of active) {
+    const steps = Math.max(2, Math.ceil(w.length / (cell / 2)));
+    for (let i = 0; i <= steps; i++) {
+      const x = w.x1 + (w.x2 - w.x1) * i / steps;
+      const z = w.z1 + (w.z2 - w.z1) * i / steps;
+      const c = Math.floor((x - minX) / cell), r = Math.floor((z - minZ) / cell);
+      if (c >= 0 && c < cols && r >= 0 && r < rows) grid[r * cols + c] = 1;
+    }
+  }
+  const stack = [0];
+  grid[0] = 2;
+  while (stack.length) {
+    const idx = stack.pop();
+    const c = idx % cols, r = Math.floor(idx / cols);
+    for (const [dc, dr] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nc = c + dc, nr = r + dr;
+      if (nc < 0 || nc >= cols || nr < 0 || nr >= rows) continue;
+      const n = nr * cols + nc;
+      if (grid[n] === 0) { grid[n] = 2; stack.push(n); }
+    }
+  }
+  let interior = 0;
+  for (const v of grid) if (v === 0) interior++;
+  if (!interior) return null;
+  // Wall cells sit on the boundary line; add back roughly half their area
+  // so the result tracks the wall centreline polygon.
+  let wallCells = 0;
+  for (const v of grid) if (v === 1) wallCells++;
+  return (interior + wallCells / 2) * cell * cell;
+}
+
 export function reconstruct(rawPoints, options = {}) {
   const points = voxelDownsample(rawPoints, options.voxelSize || 0.045);
   const { floorY, ceilingY, height } = estimateLevels(points);
@@ -619,7 +679,7 @@ export function reconstruct(rawPoints, options = {}) {
     units: 'metres',
     floorY, ceilingY, height,
     walls, openings, floorPolygon, regularization,
-    floorArea: polygonArea(floorPolygon),
+    floorArea: enclosedArea(walls) ?? polygonArea(floorPolygon),
     bounds: points.length ? {
       minX: Math.min(...xs), maxX: Math.max(...xs),
       minZ: Math.min(...zs), maxZ: Math.max(...zs)

@@ -1,7 +1,7 @@
 import {
   reconstruct, syntheticRoom, voxelDownsample,
   makeDXF, makeSVG, makeOBJ, makePLY
-} from './core.js?v=0.3';
+} from './core.js?v=0.3.1';
 
 const $ = id => document.getElementById(id);
 const planCanvas = $('plan');
@@ -770,7 +770,7 @@ async function startXR() {
 glCanvas.addEventListener('webglcontextlost', event => {
   event.preventDefault();
   log('WebGL context lost');
-  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.3.';
+  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.3.1.';
 });
 $('startXr').onclick = startXR;
 
@@ -792,5 +792,5 @@ $('startXr').onclick = startXR;
     }
   }
   drawPlan();
-  log(`Ready v0.3. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
+  log(`Ready v0.3.1. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
 })();

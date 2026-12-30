@@ -53,3 +53,56 @@ assert.ok(messyModel.walls.every(w => w.length >= 2.5), 'selected walls should b
 assert.ok(messyModel.floorArea > 17 && messyModel.floorArea < 23);
 
 console.log('All synthetic reconstruction tests passed.');
+
+// v0.3.1 stress cases: L-shaped room, interior partition with a door, and
+// a sofa front with outlier points (furniture must not become a wall).
+let seed = 42;
+const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+const noise = (s = 0.02) => (rnd() + rnd() + rnd() - 1.5) / 1.5 * s * 2;
+function wallPts(pts, x1, z1, x2, z2, { h = 2.8, gaps = [] } = {}) {
+  const len = Math.hypot(x2 - x1, z2 - z1);
+  for (let t = 0; t <= len; t += 0.07) for (let y = 0.05; y <= h; y += 0.09) {
+    if (gaps.some(g => t > g[0] && t < g[1] && y > g[2] && y < g[3])) continue;
+    const f = t / len;
+    pts.push([x1 + (x2 - x1) * f + noise(), y + noise(0.01), z1 + (z2 - z1) * f + noise()]);
+  }
+}
+function floorCeil(pts, inside, x0, x1, z0, z1) {
+  for (let x = x0; x <= x1; x += 0.15) for (let z = z0; z <= z1; z += 0.15) if (inside(x, z)) {
+    pts.push([x + noise(), noise(0.01), z + noise()]);
+    pts.push([x + noise(), 2.8 + noise(0.01), z + noise()]);
+  }
+}
+{
+  const pts = []; const poly = [[0,0],[6,0],[6,3],[3,3],[3,5],[0,5]];
+  for (let i = 0; i < poly.length; i++) { const a = poly[i], b = poly[(i + 1) % poly.length]; wallPts(pts, a[0], a[1], b[0], b[1]); }
+  floorCeil(pts, (x, z) => (z <= 3 && x >= 0 && x <= 6) || (z > 3 && x >= 0 && x <= 3), 0, 6, 0, 5);
+  const m = reconstruct(pts); summarize('L-shaped', m);
+  assert.equal(m.walls.length, 6, 'L-shaped room should have six walls');
+  assert.ok(Math.abs(m.floorArea - 24) < 1, 'L-shaped area should be about 24m², not the convex hull');
+}
+{
+  const pts = [];
+  wallPts(pts, -3.5, -2, 3.5, -2); wallPts(pts, 3.5, -2, 3.5, 2);
+  wallPts(pts, 3.5, 2, -3.5, 2); wallPts(pts, -3.5, 2, -3.5, -2);
+  wallPts(pts, 0.5, -2, 0.5, 0.8, { gaps: [[1.0, 1.9, 0, 2.1]] });
+  floorCeil(pts, () => true, -3.5, 3.5, -2, 2);
+  const m = reconstruct(pts); summarize('partitioned', m);
+  assert.equal(m.walls.length, 5, 'partitioned room should keep the interior wall');
+  assert.ok(m.openings.some(o => o.type === 'door'), 'door in the interior wall should be detected');
+}
+{
+  const pts = [];
+  wallPts(pts, -2.5, -2, 2.5, -2, { gaps: [[2.0, 3.0, 0, 2.1]] });
+  wallPts(pts, 2.5, -2, 2.5, 2);
+  wallPts(pts, 2.5, 2, -2.5, 2, { gaps: [[1.8, 3.1, 0.9, 2.2]] });
+  wallPts(pts, -2.5, 2, -2.5, -2);
+  wallPts(pts, -1.2, 1.15, 1.2, 1.15, { h: 0.95 });
+  wallPts(pts, -1.2, 1.15, -1.2, 1.95, { h: 0.95 });
+  wallPts(pts, 1.2, 1.15, 1.2, 1.95, { h: 0.95 });
+  for (let i = 0; i < 400; i++) pts.push([(rnd() - 0.5) * 5, rnd() * 2.8, (rnd() - 0.5) * 4]);
+  floorCeil(pts, () => true, -2.5, 2.5, -2, 2);
+  const m = reconstruct(pts); summarize('sofa+outliers', m);
+  assert.equal(m.walls.length, 4, 'sofa front must not become an interior wall');
+}
+console.log('v0.3.1 stress tests passed.');
