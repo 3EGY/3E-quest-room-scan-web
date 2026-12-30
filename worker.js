@@ -1,4 +1,4 @@
-import { reconstruct, roomCompleteness } from './core.js?v=0.4.1';
+import { reconstruct, roomCompleteness } from './core.js?v=0.4.2';
 
 self.onmessage = event => {
   const { id, points } = event.data;

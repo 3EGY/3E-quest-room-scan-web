@@ -1,7 +1,7 @@
 import {
   reconstruct, syntheticRoom, voxelDownsample, OccupancyGrid, roomCompleteness,
   makeDXF, makeSVG, makeOBJ, makePLY
-} from './core.js?v=0.4.1';
+} from './core.js?v=0.4.2';
 
 const $ = id => document.getElementById(id);
 const planCanvas = $('plan');
@@ -764,7 +764,7 @@ let reconstructionBusy = false;
 let reconstructionId = 0;
 let lastReconstruction = 0;
 try {
-  reconstructionWorker = new Worker(new URL('./worker.js?v=0.4.1', import.meta.url), { type: 'module' });
+  reconstructionWorker = new Worker(new URL('./worker.js?v=0.4.2', import.meta.url), { type: 'module' });
   reconstructionWorker.onmessage = event => {
     reconstructionBusy = false;
     if (event.data.error) { log(`Live reconstruction error: ${event.data.error}`); return; }
@@ -1039,7 +1039,7 @@ $('continueRoom').onclick = () => { $('workflow').hidden = true; startXR(); };
 $('finishSave').onclick = () => {
   syncPointsFromLive();
   const project = {
-    version: '0.4.1', savedAt: new Date().toISOString(),
+    version: '0.4.2', savedAt: new Date().toISOString(),
     points: voxelDownsample(points, 0.04), model, rooms: savedRooms, completeness
   };
   try { localStorage.setItem('quest-room-scan-project', JSON.stringify(project)); } catch {}
@@ -1050,7 +1050,7 @@ $('finishSave').onclick = () => {
 glCanvas.addEventListener('webglcontextlost', event => {
   event.preventDefault();
   log('WebGL context lost');
-  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.4.1.';
+  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.4.2.';
 });
 $('startXr').onclick = startXR;
 
@@ -1065,12 +1065,13 @@ $('startXr').onclick = startXR;
       const supported = await navigator.xr.isSessionSupported('immersive-ar');
       support.textContent = supported
         ? 'WebXR immersive-ar متاح على هذا الجهاز. يمكنك بدء المسح.'
-        : 'WebXR موجود لكن immersive-ar غير متاح على هذا الجهاز/المتصفح.';
-      $('startXr').disabled = !supported;
+        : 'فحص immersive-ar رجع غير متاح، لكن زر البدء مفعّل للمحاولة المباشرة وتسجيل السبب.';
+      $('startXr').disabled = false;
+      log(`isSessionSupported immersive-ar=${supported}`);
     } catch (error) {
       support.textContent = `تعذر فحص WebXR: ${error.message}`;
     }
   }
   drawPlan();
-  log(`Ready v0.4.1. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
+  log(`Ready v0.4.2. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
 })();
