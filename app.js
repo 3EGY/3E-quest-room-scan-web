@@ -1,7 +1,7 @@
 import {
   reconstruct, syntheticRoom, voxelDownsample, OccupancyGrid, roomCompleteness,
   makeDXF, makeSVG, makeOBJ, makePLY
-} from './core.js?v=0.4';
+} from './core.js?v=0.4.1';
 
 const $ = id => document.getElementById(id);
 const planCanvas = $('plan');
@@ -22,6 +22,14 @@ let addWallMode = false;
 let addWallFirstPoint = null;
 let planTransform = null;
 
+window.addEventListener('error', event => {
+  const el = document.getElementById('log');
+  if (el) el.textContent += `[error] ${event.message} (${event.filename || 'unknown'}:${event.lineno || 0})\n`;
+});
+window.addEventListener('unhandledrejection', event => {
+  const el = document.getElementById('log');
+  if (el) el.textContent += `[error] Unhandled rejection: ${event.reason?.message || event.reason}\n`;
+});
 function log(message) {
   const el = $('log');
   const time = new Date().toLocaleTimeString('en-GB');
@@ -720,12 +728,12 @@ function uploadPointCloud(time) {
 }
 
 function updateHud(time) {
-  if (!hudCtx || time - lastHudUpdate < 500) return;
+  if (!hudCtx || !hudProgram || !hudTexture || time - lastHudUpdate < 500) return;
   lastHudUpdate = time;
   const ctx = hudCtx;
   ctx.clearRect(0, 0, 640, 300);
   ctx.fillStyle = 'rgba(8, 20, 38, 0.82)';
-  ctx.beginPath(); ctx.roundRect(4, 4, 632, 292, 24); ctx.fill();
+  ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(4, 4, 632, 292, 24); else ctx.rect(4, 4, 632, 292); ctx.fill();
   ctx.fillStyle = '#ffffff';
   ctx.direction = 'rtl';
   ctx.textAlign = 'right';
@@ -756,7 +764,7 @@ let reconstructionBusy = false;
 let reconstructionId = 0;
 let lastReconstruction = 0;
 try {
-  reconstructionWorker = new Worker(new URL('./worker.js?v=0.4', import.meta.url), { type: 'module' });
+  reconstructionWorker = new Worker(new URL('./worker.js?v=0.4.1', import.meta.url), { type: 'module' });
   reconstructionWorker.onmessage = event => {
     reconstructionBusy = false;
     if (event.data.error) { log(`Live reconstruction error: ${event.data.error}`); return; }
@@ -764,7 +772,7 @@ try {
     completeness = event.data.completeness;
     lockStableWalls(provisionalModel);
   };
-  reconstructionWorker.onerror = error => log(`Live reconstruction worker error: ${error.message}`);
+  reconstructionWorker.onerror = error => { log(`Live reconstruction worker error: ${error.message}; falling back to main thread`); reconstructionWorker = null; reconstructionBusy = false; };
 } catch (error) {
   log(`Live reconstruction worker unavailable: ${error.message}`);
 }
@@ -788,7 +796,7 @@ function lockStableWalls(currentModel) {
   }
 }
 function requestLiveReconstruction(time) {
-  if (!reconstructionWorker || reconstructionBusy) return;
+  if (reconstructionBusy) return;
   if (time - lastReconstruction < 2500 || hitsSinceReconstruction < 500) return;
   const allPoints = occupancy.points(0.5);
   if (allPoints.length < 500) return;
@@ -797,7 +805,18 @@ function requestLiveReconstruction(time) {
   reconstructionBusy = true;
   const stride = Math.max(1, Math.ceil(allPoints.length / 35000));
   const snapshot = allPoints.filter((_, i) => i % stride === 0);
-  reconstructionWorker.postMessage({ id: ++reconstructionId, points: snapshot });
+  if (reconstructionWorker) {
+    reconstructionWorker.postMessage({ id: ++reconstructionId, points: snapshot });
+  } else {
+    setTimeout(() => {
+      try {
+        provisionalModel = reconstruct(snapshot, { voxelSize: 0.055 });
+        completeness = roomCompleteness(provisionalModel, snapshot);
+        lockStableWalls(provisionalModel);
+      } catch (error) { log(`Live reconstruction error: ${error.message}`); }
+      reconstructionBusy = false;
+    }, 0);
+  }
 }
 
 function finishCurrentRoom() {
@@ -808,15 +827,15 @@ function finishCurrentRoom() {
   }
   const input = points.length > 45000 ? voxelDownsample(points, 0.065) : points;
   const roomModel = input.length >= 300 ? reconstruct(input, { voxelSize: 0.055 }) : provisionalModel;
-  const roomCompleteness = roomCompleteness(roomModel, input);
+  const roomCompletenessResult = roomCompleteness(roomModel, input);
   savedRooms.push({
     index: currentRoomIndex,
     points: voxelDownsample(input, 0.05),
     model: roomModel,
-    completeness: roomCompleteness,
+    completeness: roomCompletenessResult,
     lockedWalls: [...lockedWalls.values()]
   });
-  log(`Room ${currentRoomIndex} saved: completeness=${roomCompleteness.score}%, walls=${roomModel.walls.length}, openings=${roomModel.openings.length}`);
+  log(`Room ${currentRoomIndex} saved: completeness=${roomCompletenessResult.score}%, walls=${roomModel.walls.length}, openings=${roomModel.openings.length}`);
   currentRoomIndex++;
   occupancy.clear();
   points = [];
@@ -901,6 +920,7 @@ function onXRFrame(time, frame) {
     }
 
     // Head-locked HUD: room, completeness, locked walls and next action.
+    if (!hudProgram || !hudTexture) continue;
     gl.disable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -933,14 +953,22 @@ async function startXR() {
     const supported = await navigator.xr.isSessionSupported('immersive-ar');
     if (!supported) throw new Error('immersive-ar is not supported on this device/browser');
 
-    xrSession = await navigator.xr.requestSession('immersive-ar', {
-      optionalFeatures: ['local-floor', 'hit-test', 'depth-sensing'],
-      depthSensing: {
-        usagePreference: ['gpu-optimized', 'cpu-optimized'],
-        dataFormatPreference: ['unsigned-short', 'luminance-alpha', 'float32'],
-        matchDepthView: true
-      }
-    });
+    log('Requesting immersive-ar session with depth sensing…');
+    try {
+      xrSession = await navigator.xr.requestSession('immersive-ar', {
+        optionalFeatures: ['local-floor', 'hit-test', 'depth-sensing'],
+        depthSensing: {
+          usagePreference: ['gpu-optimized', 'cpu-optimized'],
+          dataFormatPreference: ['unsigned-short', 'luminance-alpha', 'float32'],
+          matchDepthView: true
+        }
+      });
+    } catch (error) {
+      log(`Full session request failed (${error.name}: ${error.message}); retrying without depth config`);
+      xrSession = await navigator.xr.requestSession('immersive-ar', {
+        optionalFeatures: ['local-floor', 'hit-test']
+      });
+    }
     scanning = true;
     depthDiagnosticLogged = false;
     depthCaptureCount = 0;
@@ -1011,7 +1039,7 @@ $('continueRoom').onclick = () => { $('workflow').hidden = true; startXR(); };
 $('finishSave').onclick = () => {
   syncPointsFromLive();
   const project = {
-    version: '0.4', savedAt: new Date().toISOString(),
+    version: '0.4.1', savedAt: new Date().toISOString(),
     points: voxelDownsample(points, 0.04), model, rooms: savedRooms, completeness
   };
   try { localStorage.setItem('quest-room-scan-project', JSON.stringify(project)); } catch {}
@@ -1022,7 +1050,7 @@ $('finishSave').onclick = () => {
 glCanvas.addEventListener('webglcontextlost', event => {
   event.preventDefault();
   log('WebGL context lost');
-  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.4.';
+  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.4.1.';
 });
 $('startXr').onclick = startXR;
 
@@ -1044,5 +1072,5 @@ $('startXr').onclick = startXR;
     }
   }
   drawPlan();
-  log(`Ready v0.4. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
+  log(`Ready v0.4.1. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
 })();
