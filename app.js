@@ -1,7 +1,7 @@
 import {
   reconstruct, syntheticRoom, voxelDownsample, OccupancyGrid, roomCompleteness,
   makeDXF, makeSVG, makeOBJ, makePLY
-} from './core.js?v=0.4.2';
+} from './core.js?v=0.4.3';
 
 const $ = id => document.getElementById(id);
 const planCanvas = $('plan');
@@ -333,7 +333,7 @@ let lastHudUpdate = 0;
 let depthPrograms = {};
 let depthFramebuffer = null;
 let depthColourTexture = null;
-const DEPTH_GRID = 64;
+const DEPTH_GRID = 48;
 let quadBuffer = null;
 
 function initGL() {
@@ -352,8 +352,8 @@ function initGL() {
     precision mediump float;
     varying vec3 vColour;
     void main() { gl_FragColor = vec4(vColour, 0.9); }`);
-  pointsBuffer = gl.createBuffer();
-  wallBuffer = gl.createBuffer();
+  pointsBuffer = gl.createBuffer(); pointsBuffer.count = 0;
+  wallBuffer = gl.createBuffer(); wallBuffer.count = 0;
   hudProgram = makeProgram(`
     attribute vec2 position;
     varying vec2 vUv;
@@ -366,7 +366,7 @@ function initGL() {
     uniform sampler2D hudTexture;
     void main() { gl_FragColor = texture2D(hudTexture, vUv); }`);
   hudCanvas = document.createElement('canvas');
-  hudCanvas.width = 640; hudCanvas.height = 300;
+  hudCanvas.width = 512; hudCanvas.height = 256;
   hudCtx = hudCanvas.getContext('2d');
   hudTexture = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, hudTexture);
@@ -514,13 +514,13 @@ function addPoint(p, weight = 1) {
   hitsSinceReconstruction++;
 }
 function addRayPoint(origin, p, carve = true) {
-  if (carve) occupancy.addRay(origin, p, 1, 0.6);
+  if (carve && $('enableCarving')?.checked !== false) occupancy.addRay(origin, p, 1, 0.9);
   else occupancy.addHit(p, 1);
   hitsSinceReconstruction++;
 }
 
-function unprojectDepth(view, u, vTop, depthMeters) {
-  const invProj = matInvert(view.projectionMatrix);
+function unprojectDepth(view, u, vTop, depthMeters, cachedInvProj = null) {
+  const invProj = cachedInvProj || matInvert(view.projectionMatrix);
   if (!invProj) return null;
   const ndcX = u * 2 - 1;
   const ndcY = 1 - vTop * 2;
@@ -539,14 +539,15 @@ function captureCpuDepth(frame, view) {
   let added = 0;
   const grid = 56;
   const origin = [view.transform.position.x, view.transform.position.y, view.transform.position.z];
+  const invProj = matInvert(view.projectionMatrix);
   for (let iy = 0; iy < grid; iy++) {
     for (let ix = 0; ix < grid; ix++) {
       const u = (ix + 0.5) / grid;
       const v = (iy + 0.5) / grid;
       const d = info.getDepthInMeters(u, v);
       if (d > 0.3 && d < maxDepth) {
-        const p = unprojectDepth(view, u, v, d);
-        if (p) { addRayPoint(origin, p, ix % 4 === 0 && iy % 4 === 0); added++; }
+        const p = unprojectDepth(view, u, v, d, invProj);
+        if (p) { addRayPoint(origin, p, ix % 6 === 0 && iy % 6 === 0); added++; }
       }
     }
   }
@@ -617,6 +618,7 @@ function captureGpuDepth(view) {
         `raw p10/p50/p90=${pick(rawSorted, .1)}/${pick(rawSorted, .5)}/${pick(rawSorted, .9)}`);
   }
   const maxDepth = Number($('maxDepth').value);
+  const invProj = matInvert(view.projectionMatrix);
   let added = 0;
   for (let y = 0; y < DEPTH_GRID; y++) {
     for (let x = 0; x < DEPTH_GRID; x++) {
@@ -632,10 +634,10 @@ function captureGpuDepth(view) {
       if (supported < 1 && neighbours.some(v => Math.abs(v - d) > 0.32)) continue;
       const u = (x + 0.5) / DEPTH_GRID;
       const vTop = 1 - (y + 0.5) / DEPTH_GRID;
-      const p = unprojectDepth(view, u, vTop, d);
+      const p = unprojectDepth(view, u, vTop, d, invProj);
       if (p) {
         const origin = [view.transform.position.x, view.transform.position.y, view.transform.position.z];
-        addRayPoint(origin, p, x % 4 === 0 && y % 4 === 0);
+        addRayPoint(origin, p, x % 6 === 0 && y % 6 === 0);
         added++;
       }
     }
@@ -680,10 +682,10 @@ function captureHitTests(frame) {
 
 let displayOffset = 0;
 function uploadPointCloud(time) {
-  if (time - lastPointUpload < 350) return;
+  if (time - lastPointUpload < 600) return;
   lastPointUpload = time;
   const cells = [...occupancy.cells.values()].filter(cell => cell.score >= 0.5);
-  const maxDisplay = 24000;
+  const maxDisplay = 12000;
   const stride = Math.max(1, Math.ceil(cells.length / maxDisplay));
   displayOffset = (displayOffset + 997) % stride;
   const sample = cells.filter((_, i) => i % stride === displayOffset || i >= cells.length - 4000);
@@ -730,7 +732,7 @@ function uploadPointCloud(time) {
 function updateHud(time) {
   if (!hudCtx || !hudProgram || !hudTexture || time - lastHudUpdate < 500) return;
   lastHudUpdate = time;
-  const ctx = hudCtx;
+  const ctx = hudCtx; ctx.setTransform(0.8, 0, 0, 0.853, 0, 0);
   ctx.clearRect(0, 0, 640, 300);
   ctx.fillStyle = 'rgba(8, 20, 38, 0.82)';
   ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(4, 4, 632, 292, 24); else ctx.rect(4, 4, 632, 292); ctx.fill();
@@ -757,14 +759,14 @@ function updateHud(time) {
   gl.bindTexture(gl.TEXTURE_2D, null);
 }
 
-let captureIntervalMs = 140;
+let captureIntervalMs = 240;
 
 let reconstructionWorker = null;
 let reconstructionBusy = false;
 let reconstructionId = 0;
 let lastReconstruction = 0;
 try {
-  reconstructionWorker = new Worker(new URL('./worker.js?v=0.4.2', import.meta.url), { type: 'module' });
+  reconstructionWorker = new Worker(new URL('./worker.js?v=0.4.3', import.meta.url), { type: 'module' });
   reconstructionWorker.onmessage = event => {
     reconstructionBusy = false;
     if (event.data.error) { log(`Live reconstruction error: ${event.data.error}`); return; }
@@ -797,13 +799,13 @@ function lockStableWalls(currentModel) {
 }
 function requestLiveReconstruction(time) {
   if (reconstructionBusy) return;
-  if (time - lastReconstruction < 2500 || hitsSinceReconstruction < 500) return;
+  if (time - lastReconstruction < 5000 || hitsSinceReconstruction < 500) return;
   const allPoints = occupancy.points(0.5);
   if (allPoints.length < 500) return;
   lastReconstruction = time;
   hitsSinceReconstruction = 0;
   reconstructionBusy = true;
-  const stride = Math.max(1, Math.ceil(allPoints.length / 35000));
+  const stride = Math.max(1, Math.ceil(allPoints.length / 20000));
   const snapshot = allPoints.filter((_, i) => i % stride === 0);
   if (reconstructionWorker) {
     reconstructionWorker.postMessage({ id: ++reconstructionId, points: snapshot });
@@ -881,17 +883,17 @@ function onXRFrame(time, frame) {
       scanning = false;
     }
     const duration = performance.now() - started;
-    if (duration > 48) captureIntervalMs = Math.min(320, captureIntervalMs + 35);
-    else if (duration < 24) captureIntervalMs = Math.max(110, captureIntervalMs - 12);
+    if (duration > 48) captureIntervalMs = Math.min(520, captureIntervalMs + 45);
+    else if (duration < 24) captureIntervalMs = Math.max(190, captureIntervalMs - 10);
   }
   if (scanning && time - lastHitCapture > 90) {
     lastHitCapture = time;
     try { captureHitTests(frame); } catch (error) { log(`Hit-test error: ${error.message}`); }
   }
-  if (scanning) requestLiveReconstruction(time);
+  if (scanning && $('enableLive')?.checked !== false) requestLiveReconstruction(time);
 
-  uploadPointCloud(time);
-  updateHud(time);
+  try { uploadPointCloud(time); } catch (error) { log(`Point upload error: ${error.message}`); }
+  if ($('enableHud')?.checked) { try { updateHud(time); } catch (error) { log(`HUD error: ${error.message}`); $('enableHud').checked = false; } }
   const baseLayer = session.renderState.baseLayer;
   gl.bindFramebuffer(gl.FRAMEBUFFER, baseLayer.framebuffer);
   gl.enable(gl.DEPTH_TEST);
@@ -920,7 +922,7 @@ function onXRFrame(time, frame) {
     }
 
     // Head-locked HUD: room, completeness, locked walls and next action.
-    if (!hudProgram || !hudTexture) continue;
+    if (!$('enableHud')?.checked || !hudProgram || !hudTexture) continue;
     gl.disable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -939,8 +941,8 @@ function onXRFrame(time, frame) {
     gl.enable(gl.DEPTH_TEST);
     gl.useProgram(pointsProgram);
   }
-  gl.disableVertexAttribArray(positionLocation);
-  gl.disableVertexAttribArray(colourLocation);
+  if (positionLocation >= 0) gl.disableVertexAttribArray(positionLocation);
+  if (colourLocation >= 0) gl.disableVertexAttribArray(colourLocation);
   gl.bindBuffer(gl.ARRAY_BUFFER, null);
 }
 
@@ -1039,7 +1041,7 @@ $('continueRoom').onclick = () => { $('workflow').hidden = true; startXR(); };
 $('finishSave').onclick = () => {
   syncPointsFromLive();
   const project = {
-    version: '0.4.2', savedAt: new Date().toISOString(),
+    version: '0.4.3', savedAt: new Date().toISOString(),
     points: voxelDownsample(points, 0.04), model, rooms: savedRooms, completeness
   };
   try { localStorage.setItem('quest-room-scan-project', JSON.stringify(project)); } catch {}
@@ -1050,7 +1052,7 @@ $('finishSave').onclick = () => {
 glCanvas.addEventListener('webglcontextlost', event => {
   event.preventDefault();
   log('WebGL context lost');
-  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.4.2.';
+  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.4.3.';
 });
 $('startXr').onclick = startXR;
 
@@ -1073,5 +1075,5 @@ $('startXr').onclick = startXR;
     }
   }
   drawPlan();
-  log(`Ready v0.4.2. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
+  log(`Ready v0.4.3. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
 })();
