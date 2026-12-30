@@ -10,7 +10,7 @@
   <main>
     <header>
       <h1>مسح الغرفة من متصفح Quest</h1>
-      <p><b>إصدار 0.4.4 — بث مستمر للأشعة، نحت الفراغات والأبواب، تثبيت الحوائط أثناء المسح، وإضافة غرف</b></p>
+      <p><b>إصدار 0.3.1 — معالجة معمارية: دمج الحوائط المكررة وإكمال الأركان ومنع التقاطعات غير المنطقية</b></p>
       <p>نموذج أولي مستقل عن Scene Model: يجمع نقاط العمق وHit Test أثناء الحركة، ثم يستخرج الحوائط والأبواب والشبابيك والأرضية والسقف ويصدّر رسمًا معماريًا 2D و3D.</p>
       <p id="support" class="notice">جارٍ فحص دعم WebXR…</p>
     </header>
@@ -20,23 +20,10 @@
       <button id="demo">تجربة غرفة افتراضية</button>
       <button id="process">معالجة النقاط</button>
       <button id="clear">مسح البيانات</button>
-      <label><input id="enableHud" type="checkbox" disabled> HUD داخل النظارة (معطّل في نسخة التشخيص)</label>
-      <label><input id="enableLive" type="checkbox"> إعادة بناء حية</label>
-      <label><input id="enableCarving" type="checkbox" checked> نحت الفراغات</label>
       <label>أقصى عمق
         <input id="maxDepth" type="range" min="2" max="8" step="0.5" value="6">
         <span id="maxDepthValue">6 م</span>
       </label>
-    </section>
-
-    <section id="workflow" class="panel" hidden>
-      <h2>هل اكتملت الغرفة؟</h2>
-      <p id="workflowText"></p>
-      <div class="row">
-        <button id="addRoom" class="primary">إضافة غرفة أخرى</button>
-        <button id="continueRoom">استكمال نفس الغرفة</button>
-        <button id="finishSave">إنهاء وحفظ العملية</button>
-      </div>
     </section>
 
     <section class="layout">
@@ -75,14 +62,14 @@
       <ol>
         <li>افتح الصفحة من متصفح Quest عبر HTTPS، مثل GitHub Pages.</li>
         <li>اضغط «بدء المسح في Quest» ووافق على إذن البيانات المكانية/العمق إن ظهر.</li>
-        <li>لف ببطء حول الغرفة. النقاط السماوية جديدة، والخضراء مؤكدة، وإطارات الحوائط الصفراء مرشحة والخضراء مثبتة. انظر من خلال الباب المفتوح أيضًا حتى تحذف أشعة الفراغ أي نقاط عائمة.</li>
-        <li>الزناد يوقف/يستأنف. Grip يحفظ الغرفة الحالية ويبدأ غرفة تالية داخل نفس جلسة المسح. زر Y/B ينهي ويحفظ الكل ويعود للصفحة.</li>
+        <li>لف ببطء حول الغرفة وانظر للأرضية والسقف وأركان الحوائط والفتحات. مرّر الكنترولر أيضًا على الحوائط والفتحات؛ نقاط Hit Test تساعد المعالجة.</li>
+        <li>الزناد يوقف/يستأنف جمع النقاط، وزر القبضة Grip ينهي المسح ويعود للصفحة للمعالجة.</li>
         <li>راجع المسقط، احذف العناصر الخاطئة أو أضف حائطًا يدويًا، ثم صدّر DXF أو OBJ.</li>
       </ol>
       <p class="notice">هذه نسخة بحثية أولى: الفتحات والحوائط استنتاج من سحابة نقاط، وليست قياسًا مساحيًا معتمدًا. قارن أبعادًا معلومة بشريط قياس أو ليزر قبل استخدامها في مشروع حقيقي.</p>
       <canvas id="glCanvas" width="640" height="360"></canvas>
     </section>
   </main>
-  <script type="module" src="app.js?v=0.4.4"></script>
+  <script type="module" src="app.js?v=0.3.1"></script>
 </body>
 </html>

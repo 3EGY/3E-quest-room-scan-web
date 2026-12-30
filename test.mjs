@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { syntheticRoom, reconstruct, makeDXF, makeOBJ, makeSVG, OccupancyGrid, roomCompleteness } from './core.js';
+import { syntheticRoom, reconstruct, makeDXF, makeOBJ, makeSVG } from './core.js';
 
 function summarize(label, model) {
   console.log(label, JSON.stringify({
@@ -106,26 +106,3 @@ function floorCeil(pts, inside, x0, x1, z0, z1) {
   assert.equal(m.walls.length, 4, 'sofa front must not become an interior wall');
 }
 console.log('v0.3.1 stress tests passed.');
-
-
-// Open-door free-space carving: false points in the doorway must be voted out
-// by rays that pass through the opening to a surface beyond it.
-const grid = new OccupancyGrid(0.05);
-for (let i = 0; i < 3; i++) grid.addHit([1.1, 1.2, 2.0], 1); // floating door point
-grid.addHit([0, 1.2, 2.0], 3); // real wall point beside door
-for (let i = 0; i < 8; i++) grid.addRay([1.1, 1.35, 0], [1.1, 1.05, 4.2], 1, 0.6);
-const carved = grid.points(0.5);
-assert.ok(!carved.some(p => Math.abs(p[0] - 1.1) < 0.08 && Math.abs(p[2] - 2.0) < 0.08),
-  'free-space rays should remove floating doorway points');
-assert.ok(carved.some(p => Math.abs(p[0]) < 0.08 && Math.abs(p[2] - 2.0) < 0.08),
-  'real wall points should survive carving');
-
-// No hard capture stop: a tiny grid coarsens instead of refusing new points.
-const tiny = new OccupancyGrid(0.05, 40);
-for (let i = 0; i < 300; i++) tiny.addHit([i * 0.11, (i % 17) * 0.13, (i % 29) * 0.07], 2);
-assert.ok(tiny.coarsened > 0 && tiny.size > 0, 'grid should coarsen rather than stop');
-
-const completeness = roomCompleteness(model, points);
-console.log('completeness', completeness);
-assert.ok(completeness.score >= 80, 'synthetic complete room should score highly');
-console.log('v0.4 streaming/free-space tests passed.');

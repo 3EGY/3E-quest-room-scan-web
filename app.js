@@ -1,7 +1,7 @@
 import {
-  reconstruct, syntheticRoom, voxelDownsample, OccupancyGrid, roomCompleteness,
+  reconstruct, syntheticRoom, voxelDownsample,
   makeDXF, makeSVG, makeOBJ, makePLY
-} from './core.js?v=0.4.4';
+} from './core.js?v=0.3.1';
 
 const $ = id => document.getElementById(id);
 const planCanvas = $('plan');
@@ -9,27 +9,14 @@ const planCtx = planCanvas.getContext('2d');
 const glCanvas = $('glCanvas');
 
 let points = [];
-const occupancy = new OccupancyGrid(0.05);
+const liveVoxels = new Map();
+const LIVE_VOXEL_SIZE = 0.05;
 let model = null;
-let provisionalModel = null;
-let completeness = null;
-let savedRooms = [];
-let currentRoomIndex = 1;
-const lockedWalls = new Map();
-const wallStability = new Map();
 let scanning = true;
 let addWallMode = false;
 let addWallFirstPoint = null;
 let planTransform = null;
 
-window.addEventListener('error', event => {
-  const el = document.getElementById('log');
-  if (el) el.textContent += `[error] ${event.message} (${event.filename || 'unknown'}:${event.lineno || 0})\n`;
-});
-window.addEventListener('unhandledrejection', event => {
-  const el = document.getElementById('log');
-  if (el) el.textContent += `[error] Unhandled rejection: ${event.reason?.message || event.reason}\n`;
-});
 function log(message) {
   const el = $('log');
   const time = new Date().toLocaleTimeString('en-GB');
@@ -51,30 +38,17 @@ function download(name, content, type = 'text/plain') {
 }
 
 function materializeLivePoints() {
-  return occupancy.points(0.5);
+  const confirmed = [];
+  const all = [];
+  for (const cell of liveVoxels.values()) {
+    const point = [cell[0] / cell[3], cell[1] / cell[3], cell[2] / cell[3]];
+    all.push(point);
+    if (cell[3] >= 2) confirmed.push(point);
+  }
+  return confirmed.length >= 300 ? confirmed : all;
 }
 function syncPointsFromLive() {
-  if (occupancy.size) points = materializeLivePoints();
-}
-function mergeRoomModels(currentModel = null) {
-  const roomModels = [...savedRooms.map(r => r.model), ...(currentModel ? [currentModel] : [])].filter(Boolean);
-  if (!roomModels.length) return null;
-  if (roomModels.length === 1) return roomModels[0];
-  const walls = [], openings = [];
-  roomModels.forEach((roomModel, roomIndex) => {
-    for (const wall of roomModel.walls) walls.push({ ...wall, id: `room${roomIndex + 1}-${wall.id}`, room: roomIndex + 1 });
-    for (const opening of roomModel.openings) {
-      openings.push({ ...opening, id: `room${roomIndex + 1}-${opening.id}`,
-        wallId: opening.wallId ? `room${roomIndex + 1}-${opening.wallId}` : opening.wallId,
-        room: roomIndex + 1 });
-    }
-  });
-  return {
-    ...roomModels[roomModels.length - 1],
-    walls, openings,
-    floorArea: roomModels.reduce((sum, r) => sum + (r.floorArea || 0), 0),
-    rooms: roomModels.length
-  };
+  if (liveVoxels.size) points = materializeLivePoints();
 }
 
 function processPoints() {
@@ -85,9 +59,7 @@ function processPoints() {
   }
   const started = performance.now();
   const input = points.length > 45000 ? voxelDownsample(points, 0.065) : points;
-  const currentModel = reconstruct(input, { voxelSize: 0.055 });
-  completeness = roomCompleteness(currentModel, input);
-  model = mergeRoomModels(currentModel);
+  model = reconstruct(input, { voxelSize: 0.055 });
   log(`Processed ${points.length} points in ${Math.round(performance.now() - started)} ms: ` +
       `${model.walls.length} walls, ${model.openings.length} openings, height ${model.height.toFixed(2)} m`);
   if (model.regularization) {
@@ -115,9 +87,7 @@ function renderStats() {
     `الحوائط: <b>${model.walls.filter(w => !w.deleted).length}</b>`,
     `الفتحات: <b>${model.openings.filter(o => !o.deleted).length}</b>`,
     `ارتفاع السقف: <b>${model.height.toFixed(2)} م</b>`,
-    `مساحة الأرضية التقريبية: <b>${model.floorArea.toFixed(2)} م²</b>`,
-    `الغرف المحفوظة: <b>${savedRooms.length}</b>`,
-    `اكتمال الغرفة الحالية: <b>${completeness?.score ?? '—'}٪</b>`
+    `مساحة الأرضية التقريبية: <b>${model.floorArea.toFixed(2)} م²</b>`
   ].join('<br>');
 }
 
@@ -242,14 +212,14 @@ planCanvas.addEventListener('click', event => {
 });
 
 $('demo').onclick = () => {
-  occupancy.clear();
+  liveVoxels.clear();
   points = syntheticRoom();
   log(`Loaded synthetic room: ${points.length} points`);
   processPoints();
 };
 $('process').onclick = processPoints;
 $('clear').onclick = () => {
-  points = []; occupancy.clear(); savedRooms = []; currentRoomIndex = 1; lockedWalls.clear(); wallStability.clear(); provisionalModel = null; completeness = null; model = null; addWallFirstPoint = null;
+  points = []; liveVoxels.clear(); model = null; addWallFirstPoint = null;
   renderAll();
   log('Cleared scan data');
 };
@@ -271,7 +241,7 @@ document.querySelectorAll('[data-export]').forEach(button => {
     }
     if (kind === 'json') {
       return download('room-project.json', JSON.stringify({
-        points: voxelDownsample(points, 0.04), model, rooms: savedRooms, completeness
+        points: voxelDownsample(points, 0.04), model
       }, null, 2), 'application/json');
     }
     if (!model) return log('Process the scan before exporting a drawing');
@@ -286,9 +256,9 @@ $('importJson').onchange = async event => {
   if (!file) return;
   try {
     const data = JSON.parse(await file.text());
-    occupancy.clear();
+    liveVoxels.clear();
     points = Array.isArray(data.points) ? data.points : [];
-    model = data.model || null; savedRooms = Array.isArray(data.rooms) ? data.rooms : [];
+    model = data.model || null;
     if (!model && points.length) processPoints(); else renderAll();
     log(`Imported ${points.length} points from ${file.name}`);
   } catch (error) {
@@ -324,12 +294,6 @@ function makeProgram(vertexSource, fragmentSource) {
 
 let pointsProgram = null;
 let pointsBuffer = null;
-let wallBuffer = null;
-let hudProgram = null;
-let hudTexture = null;
-let hudCanvas = null;
-let hudCtx = null;
-let lastHudUpdate = 0;
 let depthPrograms = {};
 let depthFramebuffer = null;
 let depthColourTexture = null;
@@ -346,9 +310,8 @@ function initGL() {
       gl_PointSize = 3.0;
     }`, `
     precision mediump float;
-    void main() { gl_FragColor = vec4(0.05, 0.9, 0.55, 0.9); }`);
-  pointsBuffer = gl.createBuffer(); pointsBuffer.count = 0;
-  wallBuffer = gl.createBuffer(); wallBuffer.count = 0;
+    void main() { gl_FragColor = vec4(0.05, 0.85, 0.95, 0.85); }`);
+  pointsBuffer = gl.createBuffer();
   quadBuffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
@@ -482,19 +445,19 @@ let lastHitCapture = 0;
 let lastPointUpload = 0;
 let depthDiagnosticLogged = false;
 
-let hitsSinceReconstruction = 0;
 function addPoint(p, weight = 1) {
-  occupancy.addHit(p, weight);
-  hitsSinceReconstruction++;
-}
-function addRayPoint(origin, p, carve = true) {
-  if (carve && $('enableCarving')?.checked !== false) occupancy.addRay(origin, p, 1, 0.9);
-  else occupancy.addHit(p, 1);
-  hitsSinceReconstruction++;
+  if (!p.every(Number.isFinite) || liveVoxels.size > 70000) return;
+  const key = `${Math.floor(p[0] / LIVE_VOXEL_SIZE)},${Math.floor(p[1] / LIVE_VOXEL_SIZE)},${Math.floor(p[2] / LIVE_VOXEL_SIZE)}`;
+  const cell = liveVoxels.get(key);
+  if (cell) {
+    cell[0] += p[0] * weight; cell[1] += p[1] * weight; cell[2] += p[2] * weight; cell[3] += weight;
+  } else {
+    liveVoxels.set(key, [p[0] * weight, p[1] * weight, p[2] * weight, weight]);
+  }
 }
 
-function unprojectDepth(view, u, vTop, depthMeters, cachedInvProj = null) {
-  const invProj = cachedInvProj || matInvert(view.projectionMatrix);
+function unprojectDepth(view, u, vTop, depthMeters) {
+  const invProj = matInvert(view.projectionMatrix);
   if (!invProj) return null;
   const ndcX = u * 2 - 1;
   const ndcY = 1 - vTop * 2;
@@ -511,17 +474,15 @@ function captureCpuDepth(frame, view) {
   if (!info?.getDepthInMeters) return 0;
   const maxDepth = Number($('maxDepth').value);
   let added = 0;
-  const grid = 56;
-  const origin = [view.transform.position.x, view.transform.position.y, view.transform.position.z];
-  const invProj = matInvert(view.projectionMatrix);
+  const grid = 44;
   for (let iy = 0; iy < grid; iy++) {
     for (let ix = 0; ix < grid; ix++) {
       const u = (ix + 0.5) / grid;
       const v = (iy + 0.5) / grid;
       const d = info.getDepthInMeters(u, v);
       if (d > 0.3 && d < maxDepth) {
-        const p = unprojectDepth(view, u, v, d, invProj);
-        if (p) { addRayPoint(origin, p, ix % 6 === 0 && iy % 6 === 0); added++; }
+        const p = unprojectDepth(view, u, v, d);
+        if (p) { addPoint(p); added++; }
       }
     }
   }
@@ -592,7 +553,6 @@ function captureGpuDepth(view) {
         `raw p10/p50/p90=${pick(rawSorted, .1)}/${pick(rawSorted, .5)}/${pick(rawSorted, .9)}`);
   }
   const maxDepth = Number($('maxDepth').value);
-  const invProj = matInvert(view.projectionMatrix);
   let added = 0;
   for (let y = 0; y < DEPTH_GRID; y++) {
     for (let x = 0; x < DEPTH_GRID; x++) {
@@ -604,16 +564,11 @@ function captureGpuDepth(view) {
         depths[Math.max(0, y - 1) * DEPTH_GRID + x],
         depths[Math.min(DEPTH_GRID - 1, y + 1) * DEPTH_GRID + x]
       ].filter(v => v > 0);
-      const supported = neighbours.filter(v => Math.abs(v - d) <= 0.22).length;
-      if (supported < 1 && neighbours.some(v => Math.abs(v - d) > 0.32)) continue;
+      if (neighbours.length < 2 || neighbours.some(v => Math.abs(v - d) > 0.32)) continue;
       const u = (x + 0.5) / DEPTH_GRID;
       const vTop = 1 - (y + 0.5) / DEPTH_GRID;
-      const p = unprojectDepth(view, u, vTop, d, invProj);
-      if (p) {
-        const origin = [view.transform.position.x, view.transform.position.y, view.transform.position.z];
-        addRayPoint(origin, p, x % 6 === 0 && y % 6 === 0);
-        added++;
-      }
+      const p = unprojectDepth(view, u, vTop, d);
+      if (p) { addPoint(p); added++; }
     }
   }
   return added;
@@ -647,194 +602,50 @@ function captureHitTests(frame) {
     const pose = results[0].getPose(xrRefSpace);
     if (pose) {
       const p = pose.transform.position;
-      addPoint([p.x, p.y, p.z], 2);
+      addPoint([p.x, p.y, p.z], 3);
       added++;
     }
   }
   return added;
 }
 
-let displayOffset = 0;
 function uploadPointCloud(time) {
-  if (time - lastPointUpload < 600) return;
+  if (time - lastPointUpload < 1000) return;
   lastPointUpload = time;
-  const cells = [...occupancy.cells.values()].filter(cell => cell.score >= 0.5);
-  const maxDisplay = 12000;
-  const stride = Math.max(1, Math.ceil(cells.length / maxDisplay));
-  displayOffset = (displayOffset + 997) % stride;
-  const sample = cells.filter((_, i) => i % stride === displayOffset || i >= cells.length - 4000);
+  // Only confirmed voxels are displayed. Stride sampling keeps the whole
+  // room visible instead of showing only the oldest points.
+  const confirmed = [];
+  for (const cell of liveVoxels.values()) {
+    if (cell[3] >= 2) confirmed.push([cell[0] / cell[3], cell[1] / cell[3], cell[2] / cell[3]]);
+  }
+  const maxDisplay = 14000;
+  const stride = Math.max(1, Math.ceil(confirmed.length / maxDisplay));
+  const sample = confirmed.filter((_, i) => i % stride === 0);
   const data = new Float32Array(sample.length * 3);
-  sample.forEach((cell, i) => {
-    const o = i * 3;
-    data[o] = cell.sum[0] / cell.hits;
-    data[o + 1] = cell.sum[1] / cell.hits;
-    data[o + 2] = cell.sum[2] / cell.hits;
-  });
+  sample.forEach((p, i) => data.set(p, i * 3));
   gl.bindBuffer(gl.ARRAY_BUFFER, pointsBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
   gl.bindBuffer(gl.ARRAY_BUFFER, null);
   pointsBuffer.count = sample.length;
-
-  const lineData = [];
-  const addWallLines = (walls, colour, floorY, ceilingY) => {
-    for (const wall of walls || []) {
-      const corners = [
-        [wall.x1, floorY, wall.z1], [wall.x2, floorY, wall.z2],
-        [wall.x2, floorY, wall.z2], [wall.x2, ceilingY, wall.z2],
-        [wall.x2, ceilingY, wall.z2], [wall.x1, ceilingY, wall.z1],
-        [wall.x1, ceilingY, wall.z1], [wall.x1, floorY, wall.z1]
-      ];
-      for (const point of corners) lineData.push(...point);
-    }
-  };
-  for (const room of savedRooms) addWallLines(room.model.walls, [0.25, 0.55, 1], room.model.floorY, room.model.ceilingY);
-  if (provisionalModel) {
-    addWallLines(provisionalModel.walls, [1, 0.78, 0.1], provisionalModel.floorY, provisionalModel.ceilingY);
-  }
-  addWallLines([...lockedWalls.values()], [0.1, 1, 0.35],
-    provisionalModel?.floorY ?? 0, provisionalModel?.ceilingY ?? 2.7);
-  gl.bindBuffer(gl.ARRAY_BUFFER, wallBuffer);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineData), gl.DYNAMIC_DRAW);
-  gl.bindBuffer(gl.ARRAY_BUFFER, null);
-  wallBuffer.count = lineData.length / 3;
 }
 
-function updateHud(time) {
-  if (!hudCtx || !hudProgram || !hudTexture || time - lastHudUpdate < 500) return;
-  lastHudUpdate = time;
-  const ctx = hudCtx; ctx.setTransform(0.8, 0, 0, 0.853, 0, 0);
-  ctx.clearRect(0, 0, 640, 300);
-  ctx.fillStyle = 'rgba(8, 20, 38, 0.82)';
-  ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(4, 4, 632, 292, 24); else ctx.rect(4, 4, 632, 292); ctx.fill();
-  ctx.fillStyle = '#ffffff';
-  ctx.direction = 'rtl';
-  ctx.textAlign = 'right';
-  ctx.font = 'bold 34px system-ui';
-  ctx.fillText(`غرفة ${currentRoomIndex} — اكتمال ${completeness?.score ?? 0}٪`, 610, 52);
-  ctx.font = '27px system-ui';
-  ctx.fillText(`نقاط حية: ${occupancy.size.toLocaleString('ar-EG')}  •  حوائط مثبتة: ${lockedWalls.size}`, 610, 102);
-  ctx.fillText(`حوائط مرشحة: ${provisionalModel?.walls?.length ?? 0}  •  غرف محفوظة: ${savedRooms.length}`, 610, 146);
-  ctx.fillStyle = '#bfe3ff';
-  ctx.font = '24px system-ui';
-  const missing = completeness?.missing?.[0] || 'لف حول الغرفة وانظر لأعلى الحوائط والأرضية والسقف';
-  ctx.fillText(missing, 610, 196);
-  ctx.fillStyle = '#ffe08a';
-  ctx.fillText('Grip: حفظ الغرفة وبدء التالية  •  Y/B: إنهاء وحفظ الكل', 610, 246);
-  ctx.fillStyle = '#22364f'; ctx.fillRect(30, 264, 580, 16);
-  ctx.fillStyle = '#22c55e'; ctx.fillRect(30, 264, 580 * (completeness?.score ?? 0) / 100, 16);
-  gl.bindTexture(gl.TEXTURE_2D, hudTexture);
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, hudCanvas);
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-  gl.bindTexture(gl.TEXTURE_2D, null);
-}
-
-let captureIntervalMs = 240;
-
-let reconstructionWorker = null;
-let reconstructionBusy = false;
-let reconstructionId = 0;
-let lastReconstruction = 0;
-function ensureReconstructionWorker() {
-  if (reconstructionWorker) return;
-  try {
-  reconstructionWorker = new Worker(new URL('./worker.js?v=0.4.4', import.meta.url), { type: 'module' });
-  reconstructionWorker.onmessage = event => {
-    reconstructionBusy = false;
-    if (event.data.error) { log(`Live reconstruction error: ${event.data.error}`); return; }
-    provisionalModel = event.data.model;
-    completeness = event.data.completeness;
-    lockStableWalls(provisionalModel);
-  };
-  reconstructionWorker.onerror = error => { log(`Live reconstruction worker error: ${error.message}; falling back to main thread`); reconstructionWorker = null; reconstructionBusy = false; };
-  } catch (error) {
-    log(`Live reconstruction worker unavailable: ${error.message}`);
+let lastCapturePose = null;
+function shouldCaptureDepth(pose, time) {
+  if (time - lastDepthCapture < 300) return false;
+  const pos = pose.transform.position;
+  const ori = pose.transform.orientation;
+  if (!lastCapturePose || time - lastDepthCapture > 1200) {
+    lastCapturePose = { x: pos.x, y: pos.y, z: pos.z, qx: ori.x, qy: ori.y, qz: ori.z, qw: ori.w };
+    return true;
   }
-}
-
-function wallKey(wall) {
-  const mx = (wall.x1 + wall.x2) / 2, mz = (wall.z1 + wall.z2) / 2;
-  const angle = Math.round(((wall.angle % Math.PI) + Math.PI) % Math.PI / 0.12);
-  return `${Math.round(mx / 0.3)},${Math.round(mz / 0.3)},${angle},${Math.round(wall.length / 0.5)}`;
-}
-function lockStableWalls(currentModel) {
-  const seen = new Set();
-  for (const wall of currentModel.walls) {
-    const key = wallKey(wall);
-    seen.add(key);
-    const stable = (wallStability.get(key) || 0) + 1;
-    wallStability.set(key, stable);
-    if (stable >= 3 && wall.confidence >= 0.62) lockedWalls.set(key, wall);
+  const moved = Math.hypot(pos.x - lastCapturePose.x, pos.y - lastCapturePose.y, pos.z - lastCapturePose.z);
+  const dot = Math.abs(ori.x * lastCapturePose.qx + ori.y * lastCapturePose.qy +
+                       ori.z * lastCapturePose.qz + ori.w * lastCapturePose.qw);
+  if (moved > 0.035 || dot < 0.9993) {
+    lastCapturePose = { x: pos.x, y: pos.y, z: pos.z, qx: ori.x, qy: ori.y, qz: ori.z, qw: ori.w };
+    return true;
   }
-  for (const key of [...wallStability.keys()]) {
-    if (!seen.has(key)) wallStability.set(key, Math.max(0, wallStability.get(key) - 1));
-  }
-}
-function requestLiveReconstruction(time) {
-  if (reconstructionBusy) return;
-  if (time - lastReconstruction < 5000 || hitsSinceReconstruction < 500) return;
-  const allPoints = occupancy.points(0.5);
-  if (allPoints.length < 500) return;
-  lastReconstruction = time;
-  hitsSinceReconstruction = 0;
-  reconstructionBusy = true;
-  const stride = Math.max(1, Math.ceil(allPoints.length / 20000));
-  const snapshot = allPoints.filter((_, i) => i % stride === 0);
-  if (reconstructionWorker) {
-    reconstructionWorker.postMessage({ id: ++reconstructionId, points: snapshot });
-  } else {
-    setTimeout(() => {
-      try {
-        provisionalModel = reconstruct(snapshot, { voxelSize: 0.055 });
-        completeness = roomCompleteness(provisionalModel, snapshot);
-        lockStableWalls(provisionalModel);
-      } catch (error) { log(`Live reconstruction error: ${error.message}`); }
-      reconstructionBusy = false;
-    }, 0);
-  }
-}
-
-function finishCurrentRoom() {
-  syncPointsFromLive();
-  if (points.length < 300 && !provisionalModel) {
-    log('Room not saved: not enough scan evidence yet');
-    return false;
-  }
-  const input = points.length > 45000 ? voxelDownsample(points, 0.065) : points;
-  const roomModel = input.length >= 300 ? reconstruct(input, { voxelSize: 0.055 }) : provisionalModel;
-  const roomCompletenessResult = roomCompleteness(roomModel, input);
-  savedRooms.push({
-    index: currentRoomIndex,
-    points: voxelDownsample(input, 0.05),
-    model: roomModel,
-    completeness: roomCompletenessResult,
-    lockedWalls: [...lockedWalls.values()]
-  });
-  log(`Room ${currentRoomIndex} saved: completeness=${roomCompletenessResult.score}%, walls=${roomModel.walls.length}, openings=${roomModel.openings.length}`);
-  currentRoomIndex++;
-  occupancy.clear();
-  points = [];
-  provisionalModel = null;
-  completeness = null;
-  lockedWalls.clear();
-  wallStability.clear();
-  hitsSinceReconstruction = 0;
-  model = mergeRoomModels();
-  renderAll();
-  return true;
-}
-
-let finishButtonWasPressed = false;
-function pollFinishButton(frame) {
-  let pressed = false;
-  for (const input of frame.session.inputSources) {
-    if (input.gamepad?.buttons?.[5]?.pressed) pressed = true;
-  }
-  if (pressed && !finishButtonWasPressed) {
-    finishCurrentRoom();
-    frame.session.end();
-  }
-  finishButtonWasPressed = pressed;
+  return false;
 }
 
 function onXRFrame(time, frame) {
@@ -842,31 +653,25 @@ function onXRFrame(time, frame) {
   session.requestAnimationFrame(onXRFrame);
   const pose = frame.getViewerPose(xrRefSpace);
   if (!pose) return;
-  pollFinishButton(frame);
 
-  if (scanning && time - lastDepthCapture >= captureIntervalMs) {
+  if (scanning && shouldCaptureDepth(pose, time)) {
     lastDepthCapture = time;
-    const started = performance.now();
     try {
       const view = pose.views[0];
-      if (session.depthUsage === 'cpu-optimized') captureCpuDepth(frame, view);
-      else captureGpuDepth(view);
+      const added = session.depthUsage === 'cpu-optimized'
+        ? captureCpuDepth(frame, view)
+        : captureGpuDepth(view);
     } catch (error) {
       log(`Depth capture error: ${error.message}`);
       scanning = false;
     }
-    const duration = performance.now() - started;
-    if (duration > 48) captureIntervalMs = Math.min(520, captureIntervalMs + 45);
-    else if (duration < 24) captureIntervalMs = Math.max(190, captureIntervalMs - 10);
   }
-  if (scanning && time - lastHitCapture > 90) {
+  if (scanning && time - lastHitCapture > 100) {
     lastHitCapture = time;
     try { captureHitTests(frame); } catch (error) { log(`Hit-test error: ${error.message}`); }
   }
-  if (scanning && $('enableLive')?.checked) { ensureReconstructionWorker(); requestLiveReconstruction(time); }
 
-  try { uploadPointCloud(time); } catch (error) { log(`Point upload error: ${error.message}`); }
-  if ($('enableHud')?.checked) { try { updateHud(time); } catch (error) { log(`HUD error: ${error.message}`); $('enableHud').checked = false; } }
+  uploadPointCloud(time);
   const baseLayer = session.renderState.baseLayer;
   gl.bindFramebuffer(gl.FRAMEBUFFER, baseLayer.framebuffer);
   gl.enable(gl.DEPTH_TEST);
@@ -874,81 +679,66 @@ function onXRFrame(time, frame) {
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.useProgram(pointsProgram);
   const positionLocation = gl.getAttribLocation(pointsProgram, 'position');
-    const mvpLocation = gl.getUniformLocation(pointsProgram, 'mvp');
+  gl.bindBuffer(gl.ARRAY_BUFFER, pointsBuffer);
+  gl.enableVertexAttribArray(positionLocation);
+  gl.vertexAttribPointer(positionLocation, 3, gl.FLOAT, false, 0, 0);
   for (const view of pose.views) {
     const viewport = baseLayer.getViewport(view);
     gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
     const viewInverse = matInvert(view.transform.matrix);
     if (!viewInverse) continue;
     const mvp = matMultiply(view.projectionMatrix, viewInverse);
-    gl.uniformMatrix4fv(mvpLocation, false, mvp);
-
-    for (const [buffer, mode] of [[pointsBuffer, gl.POINTS], [wallBuffer, gl.LINES]]) {
-      if (!buffer.count) continue;
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-      gl.enableVertexAttribArray(positionLocation);
-      gl.vertexAttribPointer(positionLocation, 3, gl.FLOAT, false, 0, 0);
-      gl.drawArrays(mode, 0, buffer.count);
-    }
-
+    gl.uniformMatrix4fv(gl.getUniformLocation(pointsProgram, 'mvp'), false, mvp);
+    if (pointsBuffer.count) gl.drawArrays(gl.POINTS, 0, pointsBuffer.count);
   }
-  if (positionLocation >= 0) gl.disableVertexAttribArray(positionLocation);
+  gl.disableVertexAttribArray(positionLocation);
   gl.bindBuffer(gl.ARRAY_BUFFER, null);
 }
 
 async function startXR() {
-  let step = 'checking WebXR';
   try {
     if (!window.isSecureContext) throw new Error('WebXR requires HTTPS or localhost');
     if (!navigator.xr) throw new Error('navigator.xr is not available in this browser');
-    step = 'initializing WebGL'; initGL();
-    step = 'making WebGL XR compatible'; if (gl.makeXRCompatible) await gl.makeXRCompatible();
+    initGL();
+    if (gl.makeXRCompatible) await gl.makeXRCompatible();
     const supported = await navigator.xr.isSessionSupported('immersive-ar');
     if (!supported) throw new Error('immersive-ar is not supported on this device/browser');
 
-    step = 'requesting immersive-ar session'; log('Requesting immersive-ar session with depth sensing…');
-    try {
-      xrSession = await navigator.xr.requestSession('immersive-ar', {
-        optionalFeatures: ['local-floor', 'hit-test', 'depth-sensing'],
-        depthSensing: {
-          usagePreference: ['gpu-optimized', 'cpu-optimized'],
-          dataFormatPreference: ['unsigned-short', 'luminance-alpha', 'float32'],
-          matchDepthView: true
-        }
-      });
-    } catch (error) {
-      log(`Full session request failed (${error.name}: ${error.message}); retrying without depth config`);
-      xrSession = await navigator.xr.requestSession('immersive-ar', {
-        optionalFeatures: ['local-floor', 'hit-test']
-      });
-    }
+    xrSession = await navigator.xr.requestSession('immersive-ar', {
+      optionalFeatures: ['local-floor', 'hit-test', 'depth-sensing'],
+      depthSensing: {
+        usagePreference: ['gpu-optimized', 'cpu-optimized'],
+        dataFormatPreference: ['unsigned-short', 'luminance-alpha', 'float32'],
+        matchDepthView: true
+      }
+    });
     scanning = true;
     depthDiagnosticLogged = false;
     depthCaptureCount = 0;
     lastCapturePose = null;
     lastDepthCapture = 0;
-    if (!occupancy.size && points.length) {
+    if (!liveVoxels.size && points.length) {
       for (const point of points) addPoint(point, 2);
     }
     log(`XR session started. Features: ${(xrSession.enabledFeatures || []).join(', ') || 'unknown'}`);
     log(`Depth usage=${xrSession.depthUsage || 'none'}, format=${xrSession.depthDataFormat || 'none'}`);
 
-    step = 'requesting reference space'; try { xrRefSpace = await xrSession.requestReferenceSpace('local-floor'); }
+    try { xrRefSpace = await xrSession.requestReferenceSpace('local-floor'); }
     catch { xrRefSpace = await xrSession.requestReferenceSpace('local'); }
 
-    step = 'creating XRWebGLBinding'; xrBinding = window.XRWebGLBinding ? new XRWebGLBinding(xrSession, gl) : null;
-    step = 'creating XRWebGLLayer'; const baseLayer = new XRWebGLLayer(xrSession, gl, { alpha: true, antialias: false });
-    step = 'updating render state'; await xrSession.updateRenderState({ baseLayer, depthNear: 0.1 });
+    xrBinding = window.XRWebGLBinding ? new XRWebGLBinding(xrSession, gl) : null;
+    const baseLayer = new XRWebGLLayer(xrSession, gl, { alpha: true, antialias: false });
+    await xrSession.updateRenderState({ baseLayer, depthNear: 0.1 });
 
-    step = 'creating hit-test sources'; await refreshHitSources();
+    await refreshHitSources();
     xrSession.addEventListener('inputsourceschange', refreshHitSources);
     xrSession.addEventListener('select', () => {
       scanning = !scanning;
-      log(scanning ? 'Scanning resumed' : `Scanning paused at ${occupancy.size} voxels`);
+      log(scanning ? 'Scanning resumed' : `Scanning paused at ${liveVoxels.size} voxels`);
     });
     xrSession.addEventListener('squeeze', () => {
-      log('Grip pressed: saving current room and starting the next room in the same coordinate frame');
-      finishCurrentRoom();
+      log('Grip pressed: ending XR session');
+      xrSession?.end();
     });
     xrSession.addEventListener('end', () => {
       const endedSession = xrSession;
@@ -957,18 +747,13 @@ async function startXR() {
       for (const source of hitSources) source.cancel?.();
       hitSources = [];
       syncPointsFromLive();
-      log(`XR session ended: ${occupancy.size} voxels, ${points.length} live points, ${savedRooms.length} saved rooms`);
+      log(`XR session ended: ${liveVoxels.size} voxels, ${points.length} confirmed points`);
       $('support').textContent = 'انتهى المسح. جارٍ تجهيز المسقط…';
       // Let the browser restore the 2D page before reconstruction starts.
       setTimeout(() => {
         try {
-          if (points.length >= 300) processPoints();
-          else { model = mergeRoomModels(); renderAll(); }
-          $('workflow').hidden = false;
-          $('workflowText').textContent = savedRooms.length
-            ? `تم حفظ ${savedRooms.length} غرفة. اكتمال آخر غرفة ${savedRooms[savedRooms.length - 1].completeness.score}٪. هل تريد إضافة غرفة أخرى؟`
-            : `اكتمال الغرفة الحالية ${completeness?.score ?? 0}٪. هل تريد إضافة غرفة أخرى أم حفظ العملية؟`;
-          $('support').textContent = 'اكتملت المعالجة. اختر إضافة غرفة أخرى أو حفظ العملية.';
+          processPoints();
+          $('support').textContent = 'اكتملت المعالجة. راجع المسقط والسجل ثم صدّر النتيجة.';
         } catch (error) {
           log(`Processing failed: ${error.stack || error.message}`);
           $('support').textContent = 'حدث خطأ أثناء المعالجة؛ النقاط محفوظة ويمكن تصدير JSON.';
@@ -977,33 +762,15 @@ async function startXR() {
     });
     xrSession.requestAnimationFrame(onXRFrame);
   } catch (error) {
-    log(`Could not start XR at step [${step}]: ${error.name || ''} ${error.message}`);
-    alert(`تعذر بدء المسح عند خطوة ${step}: ${error.name || ''} ${error.message}`);
+    log(`Could not start XR: ${error.name || ''} ${error.message}`);
+    alert(`تعذر بدء المسح: ${error.message}`);
   }
 }
 
-$('addRoom').onclick = () => {
-  if (occupancy.size && points.length >= 300) finishCurrentRoom();
-  $('workflow').hidden = true;
-  log('Adding another room. Note: a new XR session may reset its local origin; rooms are kept as separate layers until registration is added.');
-  startXR();
-};
-$('continueRoom').onclick = () => { $('workflow').hidden = true; startXR(); };
-$('finishSave').onclick = () => {
-  syncPointsFromLive();
-  const project = {
-    version: '0.4.4', savedAt: new Date().toISOString(),
-    points: voxelDownsample(points, 0.04), model, rooms: savedRooms, completeness
-  };
-  try { localStorage.setItem('quest-room-scan-project', JSON.stringify(project)); } catch {}
-  download('room-project.json', JSON.stringify(project, null, 2), 'application/json');
-  $('workflow').hidden = true;
-  $('support').textContent = 'تم حفظ العملية وتنزيل ملف JSON.';
-};
 glCanvas.addEventListener('webglcontextlost', event => {
   event.preventDefault();
   log('WebGL context lost');
-  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.4.4.';
+  $('support').textContent = 'فُقد سياق WebGL. أغلق الصفحة وافتحها من جديد، ثم جرّب إصدار 0.3.1.';
 });
 $('startXr').onclick = startXR;
 
@@ -1018,13 +785,12 @@ $('startXr').onclick = startXR;
       const supported = await navigator.xr.isSessionSupported('immersive-ar');
       support.textContent = supported
         ? 'WebXR immersive-ar متاح على هذا الجهاز. يمكنك بدء المسح.'
-        : 'فحص immersive-ar رجع غير متاح، لكن زر البدء مفعّل للمحاولة المباشرة وتسجيل السبب.';
-      $('startXr').disabled = false;
-      log(`isSessionSupported immersive-ar=${supported}`);
+        : 'WebXR موجود لكن immersive-ar غير متاح على هذا الجهاز/المتصفح.';
+      $('startXr').disabled = !supported;
     } catch (error) {
       support.textContent = `تعذر فحص WebXR: ${error.message}`;
     }
   }
   drawPlan();
-  log(`Ready v0.4.4. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
+  log(`Ready v0.3.1. WebGL2=${isWebGL2}, secureContext=${window.isSecureContext}`);
 })();
